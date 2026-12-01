@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title>Creative Controls — UI tests</title>
+    <style>
+      body { margin: 0; padding: 2rem; font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; color: #18181b; }
+      h1 { font-size: 1.25rem; margin: 0 0 1rem; }
+      #summary { font-weight: 600; margin-bottom: 1rem; }
+      #summary.failed { color: #dc2626; }
+      ol { padding-left: 1.5rem; font: 13px/1.6 ui-monospace, monospace; }
+      .fail { color: #dc2626; }
+      .fail pre { margin: .25rem 0 .75rem; white-space: pre-wrap; }
+      /* On screen but invisible: panels only update rows that intersect the viewport. */
+      #sandbox { position: fixed; left: 0; top: 0; width: 320px; opacity: 0; pointer-events: none; }
+    </style>
+  </head>
+  <body>
+    <h1>Creative Controls — UI tests</h1>
+    <div id="summary">Running…</div>
+    <ol id="results"></ol>
+    <div id="sandbox"></div>
+    <script type="module" src="/demo/ui-tests.js"></script>
+  </body>
+</html>

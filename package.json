@@ -1,0 +1,41 @@
+{
+  "name": "pat-gui",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./ui": {
+      "types": "./dist/ui.d.ts",
+      "import": "./dist/ui.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "pnpm build && node --test tests/*.test.mjs",
+    "demo": "pnpm build && node demo/server.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  },
+  "description": "A typed, Tweakpane-style control panel for creative coding. Works with Three.js, OGL, gl-matrix, or plain objects.",
+  "keywords": [
+    "gui",
+    "tweakpane",
+    "controls",
+    "creative-coding",
+    "webgl",
+    "three",
+    "ogl"
+  ]
+}
