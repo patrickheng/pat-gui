@@ -115,6 +115,9 @@ test('runs button handlers', () => {
 test('normalizes colors and converts them for shaders', () => {
   const controls = createControls('palette', { tint: color('#ABC8', { alpha: true }), base: '#123' })
   assert.equal(controls.values.tint, '#aabbcc88')
+  // Inferred colors never carry alpha: they are always 6-digit hex.
+  assert.equal(createControls('plain', { c: '#FF000080', d: '#abc' }).values.c, '#ff0000')
+  assert.equal(createControls('plain2', { d: '#ABC' }).values.d, '#aabbcc')
   assert.equal(controls.values.base, '#112233')
   assert.throws(() => controls.set('tint', 'red'), /hex color/)
   assert.deepEqual(hexToRgb('#ff000080').map((n) => Number(n.toFixed(2))), [1, 0, 0, 0.5])

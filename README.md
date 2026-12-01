@@ -40,7 +40,7 @@ Plain values are inferred: `boolean` → switch, `number` → field, hex `string
 | `number(v, { min, max, step, unit, format })` | `number` | Slider when bounded. Pull past an end: it stretches and springs back. |
 | `knob(v, { min, max, step, unit })` | `number` | Rotary knob. Drag up or down. |
 | `toggle(v)`, `text(v, { multiline, rows, placeholder })` | `boolean`, `string` | |
-| `color(v, { alpha })` | `string` | `#rrggbb` or `#rrggbbaa`. The swatch opens a popover picker. |
+| `color(v, { alpha })` | `string` | Always `#rrggbb`; `#rrggbbaa` only with `alpha: true`. The swatch opens a popover picker. |
 | `select(v, options)`, `radio(v, options, { columns })` | option | Array or `{ Label: value }` record. |
 | `vec2`, `vec3`, `vec4(v, { min, max, step, x, y, z, w, invertY })` | shape of `v` | Arrays, `{ x, y }`, typed arrays, engine objects. 2D gets a pad. |
 | `quat(v)` | shape of `v` | Euler angles in degrees (XYZ); stored normalized. |

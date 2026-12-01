@@ -805,7 +805,7 @@ function infer(entry: unknown): ValueControl<unknown> {
   if (typeof entry === 'boolean') return toggle(entry)
   if (typeof entry === 'number') return number(entry)
   if (typeof entry === 'string') return /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(entry)
-    ? color(entry, { alpha: entry.length === 5 || entry.length === 9 })
+    ? color(entry) // inferred colors are always #rrggbb; alpha is opt-in through color(v, { alpha: true })
     : text(entry)
   const numbers = vectorToArray(entry)
   if (isMatrixObject(entry)) return matrix(entry as MatrixValue)

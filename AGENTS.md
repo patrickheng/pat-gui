@@ -105,7 +105,7 @@ const { applied, skipped } = controls.load(json)
 | A bounded number | `number(v, { min, max })` (pill slider) or `knob(v, { min, max })` | `number` |
 | An unbounded number | `0.5` or `number(v)` | `number` |
 | A choice | `select(v, options)`; `radio(v, options)` for 2–4 short options | option union |
-| A color | `'#rrggbb'` or `color(v, { alpha })` | hex `string` |
+| A color | `'#rrggbb'` or `color(v, { alpha: true })` | hex `string`, always 6 digits unless `alpha: true` |
 | 2D–4D vector | `[x, y]`, `{ x, y }`, `vec2/3/4(v)` | same shape as `v` |
 | A rotation | `quat(v)` (edited as Euler degrees) | same shape as `v` |
 | A matrix | `mat3(v)`, `mat4(v)`, `matrix(v, { rows, cols })` | same shape as `v` |

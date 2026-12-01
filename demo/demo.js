@@ -23,7 +23,7 @@ themeButton.addEventListener('click', () => {
 // Playground -------------------------------------------------------------------
 const scene = createControls('demo-scene', {
   shape: folder({
-    accent: color('#3459dfee', { alpha: true }),
+    accent: '#3459df',
     form: radio('soft', { Circle: 'circle', Soft: 'soft', Square: 'square' }),
     scale: number(1, { min: 0.5, max: 1.5 }),
     rotation: knob(18, { min: -180, max: 180, step: 1, unit: '°' }),
