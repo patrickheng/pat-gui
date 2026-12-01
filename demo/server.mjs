@@ -1,7 +1,9 @@
 import { createReadStream } from 'node:fs'
 import { createServer } from 'node:http'
 
-const port = Number(process.env.PORT ?? 4173)
+// PORT pins the port; without it, the server takes the first free port from 4173.
+const pinned = process.env.PORT !== undefined
+const firstPort = Number(process.env.PORT ?? 4173)
 const files = new Map([
   ['/', ['./index.html', 'text/html']],
   ['/demo/demo.js', ['./demo.js', 'text/javascript']],
@@ -12,7 +14,7 @@ const files = new Map([
   ['/dist/ui.js', ['../dist/ui.js', 'text/javascript']],
 ])
 
-createServer((request, response) => {
+const server = createServer((request, response) => {
   const file = files.get(request.url?.split('?')[0])
   if (!file) {
     response.writeHead(404).end('Not found')
@@ -28,6 +30,15 @@ createServer((request, response) => {
     if (!response.headersSent) response.writeHead(404)
     response.end()
   })
-}).listen(port, '127.0.0.1', () => {
-  console.log(`pat-gui demo: http://127.0.0.1:${port}`)
 })
+
+function listen(port) {
+  server.once('error', (error) => {
+    if (error.code === 'EADDRINUSE' && !pinned && port < firstPort + 20) return listen(port + 1)
+    console.error(error.code === 'EADDRINUSE' ? `Port ${port} is already in use.` : error)
+    process.exit(1)
+  })
+  server.listen(port, '127.0.0.1')
+}
+server.once('listening', () => console.log(`pat-gui demo: http://127.0.0.1:${server.address().port}`))
+listen(firstPort)

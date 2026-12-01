@@ -2,7 +2,7 @@
 
 A typed control panel for creative development, in the spirit of Tweakpane. Declare parameters once, read them as plain values from CSS, GSAP, canvas, or WebGL, and mount a floating panel only when you need to tweak them. It works with Three.js, OGL, gl-matrix, or your own engine objects.
 
-The full documentation and live examples are on the demo site: run `pnpm demo` and open `http://127.0.0.1:4173`.
+The full documentation and live examples are on the demo site: run `pnpm demo` and open the URL it prints (port 4173, or the next free one; `PORT=…` pins it).
 
 ```ts
 import { createControls, number, select, button, vec3, quat } from 'pat-gui'
