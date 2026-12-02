@@ -118,11 +118,12 @@ render()
 const sidebar = document.querySelector('#sidebar')
 const article = document.querySelector('#docs')
 const escape = (value) => value.replace(/[&<>]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char])
-// A tiny highlighter: comments, strings, numbers, and the library's functions.
+// A tiny highlighter: comments, strings, numbers, and the library's functions. URLs stay plain.
 const highlight = (code) => escape(code).replace(
-  /(\/\/[^\n]*|#[^\n]*)|('[^'\n]*'|`[^`\n]*`)|\b(\d+(?:\.\d+)?)\b|\b(createControls|mountPanel|number|knob|toggle|text|color|select|radio|vec2|vec3|vec4|quat|mat3|mat4|matrix|list|interval|bezier|spring|springAt|ease|easeFn|easeAt|monitor|button|separator|fps|folder|tabs|bind|onChange|onAction|onSchemaChange|load|set|reset|add|remove|update)\b/g,
-  (match, comment, string, digits, keyword) =>
-    comment ? `<span class="tok-c">${comment}</span>`
+  /(https?:\/\/[^\s'`]+)|(\/\/[^\n]*|#[^\n]*)|('[^'\n]*'|`[^`\n]*`)|\b(\d+(?:\.\d+)?)\b|\b(createControls|mountPanel|number|knob|toggle|text|color|select|radio|vec2|vec3|vec4|quat|mat3|mat4|matrix|list|interval|bezier|spring|springAt|ease|easeFn|easeAt|monitor|button|separator|fps|folder|tabs|bind|onChange|onAction|onSchemaChange|load|set|reset|add|remove|update)\b/g,
+  (match, url, comment, string, digits, keyword) =>
+    url ? url
+      : comment ? `<span class="tok-c">${comment}</span>`
       : string ? `<span class="tok-s">${string}</span>`
       : digits ? `<span class="tok-n">${digits}</span>`
       : `<span class="tok-k">${keyword}</span>`,

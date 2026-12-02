@@ -19,13 +19,12 @@ export const sections = [
   },
   {
     category: 'Getting started', id: 'install', title: 'Install',
-    body: `<p>pat-gui is a self-contained folder with no dependencies. Copy it into a workspace, or extract it with its history into its own repository.</p>`,
-    code: `# in a pnpm workspace: copy packages/pat-gui, then
-pnpm add pat-gui --workspace
+    body: `<p>pat-gui has no runtime dependencies. Each release on GitHub ships a ready-built package: install it by URL and pin the version. Releases follow semantic versioning; before 1.0, a minor bump (0.2 → 0.3) may break the API, so read the <a href="https://github.com/patrickheng/pat-gui/blob/main/CHANGELOG.md">changelog</a> before upgrading.</p>`,
+    code: `# pnpm, npm, or yarn: the release tarball contains the built files
+pnpm add https://github.com/patrickheng/pat-gui/releases/download/v0.2.0/pat-gui-0.2.0.tgz
 
-# or extract it with its history (from the portfolio repo)
-git subtree split --prefix=packages/pat-gui -b pat-gui
-git push git@github.com:you/pat-gui.git pat-gui:main`,
+# or work on it locally next to your project
+pnpm add link:../pat-gui`,
   },
   {
     category: 'Getting started', id: 'quick-start', title: 'Quick start',
@@ -331,7 +330,7 @@ stop()`,
     category: 'Integrations', id: 'vue', title: 'Vue and Nuxt',
     body: `<p>Pass Vue's <code>reactive</code> so panel edits update components. Mount the panel only in development.</p>`,
     code: `import { reactive } from 'vue'
-export const controls = createControls('portfolio', { gap: 32 }, { reactive })
+export const controls = createControls('site', { gap: 32 }, { reactive })
 
 onMounted(async () => {
   if (!import.meta.dev) return

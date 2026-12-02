@@ -1,8 +1,18 @@
 # pat-gui — guide for agents
 
-Read this before using or changing pat-gui. The [README](README.md) is the human overview; the demo site (`pnpm demo`) has a live example for every control. Exported functions carry JSDoc with examples.
+Read this before using or changing pat-gui. The [README](README.md) is the human overview; the docs site (https://patrickheng.github.io/pat-gui/, or `pnpm demo` locally) has a live example for every control. Exported functions carry JSDoc with examples.
 
 pat-gui is a typed control panel for creative coding. A **schema** declares parameters once; the **store** (`createControls`) owns plain, typed values your code reads; the **panel** (`mountPanel`, in `pat-gui/ui`) edits them in development.
+
+## Installing in another project
+
+Install a pinned release by URL; never copy the source into the other project:
+
+```sh
+pnpm add https://github.com/patrickheng/pat-gui/releases/download/v0.2.0/pat-gui-0.2.0.tgz
+```
+
+To upgrade, read [CHANGELOG.md](CHANGELOG.md) for every version in between (before 1.0, a minor bump may break the API), change the version in the URL, and run the project's checks. A change pat-gui itself needs goes into this repository and a new release, not into the consuming project.
 
 ## Golden rules
 
@@ -38,7 +48,7 @@ reveal.onChange(({ last }) => { if (last) rebuildTimeline() })  // rebuild only 
 ```ts
 // config/creative.ts
 import { reactive } from 'vue'
-export const look = createControls('portfolio:look', { gap: number(32, { min: 12, max: 64, unit: 'px' }) }, { reactive })
+export const look = createControls('app:look', { gap: number(32, { min: 12, max: 64, unit: 'px' }) }, { reactive })
 
 // App.vue — development only
 let panel: { dispose(): void } | undefined
@@ -214,8 +224,9 @@ Measured in headless Chrome with 1,000 controls in 50 folders and a 500-point li
 
 ## Changing pat-gui
 
-- Keep it self-contained: no imports outside this folder and no runtime dependencies.
-- Public API changes (factory names, options, store methods, value shapes) are human decisions in the portfolio; propose them first.
+- Keep it self-contained: no runtime dependencies.
+- Add every user-visible change under `## Unreleased` in `CHANGELOG.md`; breaking changes go under a **Breaking** heading with the migration. Releases follow [RELEASING.md](RELEASING.md).
+- Public API changes (factory names, options, store methods, value shapes) are human decisions: propose them in an issue or PR description first, and record them in CHANGELOG.md.
 - To add a control type, follow the checklist at the top of `src/index.ts`, then add a docs section in `demo/docs.js` with a live `schema`.
 - Write comments for the why, not the what. Keep user-facing errors prefixed with the control path.
 
@@ -224,7 +235,7 @@ Measured in headless Chrome with 1,000 controls in 50 folders and a 500-point li
 ```sh
 pnpm test        # build + core and engine tests (Node)
 pnpm typecheck   # sources and tests/types.ts
-pnpm demo        # then open <printed URL>/tests (from the portfolio root: pnpm dev:gui): every browser test must pass
+pnpm demo        # then open <printed URL>/tests: every browser test must pass
 ```
 
 Report the exact commands and results. Pointer drags (scrub, pill spring, pads, curve editors, throwing the panel, dragging while rows are added) need a real pointer: check them by hand or with a browser driver and say so.

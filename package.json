@@ -1,12 +1,32 @@
 {
   "name": "pat-gui",
   "version": "0.2.0",
-  "private": true,
+  "description": "A typed, Tweakpane-style control panel for creative coding. Works with Three.js, OGL, gl-matrix, or plain objects.",
+  "keywords": [
+    "gui",
+    "tweakpane",
+    "controls",
+    "creative-coding",
+    "webgl",
+    "three",
+    "ogl"
+  ],
+  "homepage": "https://patrickheng.github.io/pat-gui/",
+  "bugs": {
+    "url": "https://github.com/patrickheng/pat-gui/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/patrickheng/pat-gui.git"
+  },
+  "license": "MIT",
+  "author": "Patrick Heng",
   "type": "module",
+  "sideEffects": false,
   "files": [
     "dist",
     "src",
-    "README.md"
+    "CHANGELOG.md"
   ],
   "exports": {
     ".": {
@@ -18,24 +38,26 @@
       "import": "./dist/ui.js"
     }
   },
+  "types": "./dist/index.d.ts",
+  "packageManager": "pnpm@10.28.2",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "prepare": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "pnpm build && node --test tests/*.test.mjs",
-    "demo": "pnpm build && node demo/server.mjs"
+    "test": "tsc -p tsconfig.build.json && node --test tests/*.test.mjs",
+    "demo": "tsc -p tsconfig.build.json && node demo/server.mjs",
+    "site": "tsc -p tsconfig.build.json && node scripts/build-site.mjs",
+    "check": "pnpm typecheck && pnpm test && pnpm site",
+    "version": "node scripts/sync-version.mjs && git add README.md AGENTS.md demo/docs.js demo/index.html"
   },
   "devDependencies": {
     "typescript": "5.9.3"
   },
-  "description": "A typed, Tweakpane-style control panel for creative coding. Works with Three.js, OGL, gl-matrix, or plain objects.",
-  "keywords": [
-    "gui",
-    "tweakpane",
-    "controls",
-    "creative-coding",
-    "webgl",
-    "three",
-    "ogl"
-  ]
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
 }

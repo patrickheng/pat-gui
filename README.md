@@ -1,8 +1,37 @@
-# pat-gui
+<h1 align="center">pat-gui</h1>
 
-A typed control panel for creative development, in the spirit of Tweakpane. Declare parameters once, read them as plain values from CSS, GSAP, canvas, or WebGL, and mount a floating panel only when you need to tweak them. It works with Three.js, OGL, gl-matrix, or your own engine objects.
+<p align="center">
+  A typed control panel for creative coding, in the spirit of Tweakpane.<br>
+  Three.js, OGL, gl-matrix, or plain objects. No runtime dependencies.
+</p>
 
-The full documentation and live examples are on the demo site: run `pnpm demo` and open the URL it prints (port 4173, or the next free one; `PORT=…` pins it).
+<p align="center">
+  <a href="https://patrickheng.github.io/pat-gui/"><strong>Live docs and playground</strong></a> ·
+  <a href="https://patrickheng.github.io/pat-gui/tests/">Browser tests</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="https://github.com/patrickheng/pat-gui/releases">Releases</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/patrickheng/pat-gui/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/patrickheng/pat-gui/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/patrickheng/pat-gui/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/patrickheng/pat-gui?sort=semver"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
+</p>
+
+Declare parameters once, read them as plain values from CSS, GSAP, canvas, or WebGL, and mount a floating panel only when you need to tweak them.
+
+## Install
+
+Every [release](https://github.com/patrickheng/pat-gui/releases) ships a ready-built package. Install it by URL; the version is in the URL, so it stays pinned:
+
+```sh
+pnpm add https://github.com/patrickheng/pat-gui/releases/download/v0.2.0/pat-gui-0.2.0.tgz
+# npm install … and yarn add … take the same URL
+```
+
+TypeScript types are included. The panel is a separate `pat-gui/ui` entry, so production builds can leave it out.
+
+## Example
 
 ```ts
 import { createControls, number, select, button, vec3, quat } from 'pat-gui'
@@ -37,7 +66,7 @@ gui.get('speed')                                 // added controls are read by p
 
 The core has no DOM or framework dependency. The panel is a separate `/ui` entry, isolated in Shadow DOM, so production builds can leave it out. About 13 KB (core) and 28 KB (panel) gzipped, unminified.
 
-Agents: read [AGENTS.md](AGENTS.md) for rules, recipes, pitfalls, and validation.
+Using an AI agent? Point it to [AGENTS.md](AGENTS.md): rules, recipes, pitfalls, and how to validate changes.
 
 ## Controls
 
@@ -106,7 +135,7 @@ controls.update('speed', { max: 10, label: 'Speed' })      // also options, hidd
 controls.remove('lights.key')
 ```
 
-In Vue, pass `reactive` so panel edits update components: `createControls('portfolio', { … }, { reactive })`.
+In Vue, pass `reactive` so panel edits update components: `createControls('site', { … }, { reactive })`.
 
 ## Panel
 
@@ -120,32 +149,28 @@ panel.show(); panel.hide(); panel.toggle(); panel.setExpanded(false); panel.disp
 
 Drag number fields to scrub or click to type (<kbd>Shift</kbd> ×10, <kbd>Alt</kbd> ×0.1). Double-click a label (or a spring or ease curve) to restore its default. Drag spring and ease curves directly; the legend on hover names each direction, and ▶ replays the motion. Click the title to collapse; drag or throw it to float the panel. The panel's ⋯ menu moves it to the other side or docks it back; every ⋯ menu copies, pastes, exports, imports, or resets its group.
 
-## Tests
+## Versions
 
-- `pnpm test`: core and engine interop tests (Three.js-, OGL-, and gl-matrix-shaped objects). `pnpm typecheck` checks the type tests.
-- `pnpm demo`, then open `/tests`: browser tests for every control.
+pat-gui follows [semantic versioning](https://semver.org). Before 1.0, a **minor** bump (0.2 → 0.3) may change the API and a **patch** bump (0.2.0 → 0.2.1) only fixes. Every change is listed in the [changelog](CHANGELOG.md).
 
-## Reuse elsewhere
-
-The folder is self-contained: no dependency besides TypeScript for the build, no import outside itself, its own tests, demo, and `.gitignore`. `prepare` builds `dist/` on install.
-
-```sh
-# Another pnpm workspace: copy this folder into packages/, then
-pnpm add pat-gui --workspace
-
-# Any project: pack a tarball
-pnpm pack && pnpm add /path/to/pat-gui-0.2.0.tgz
-
-# Its own repository, with history (run from the portfolio root)
-git subtree split --prefix=packages/pat-gui -b pat-gui
-git push git@github.com:patrickheng/pat-gui.git pat-gui:main
-```
+- Pin an exact release in each project (the URL above does), and upgrade on purpose by changing the version in the URL.
+- Watch the repository's releases (Watch → Custom → Releases) to hear about new versions.
+- Maintainers: the release process is in [RELEASING.md](RELEASING.md).
 
 ## Develop
 
 ```sh
 pnpm install
 pnpm test        # build, then core and engine tests (Node)
-pnpm typecheck
+pnpm typecheck   # sources and type tests
 pnpm demo        # docs and playground on http://127.0.0.1:4173, browser tests on /tests
+pnpm site        # static site in site/, as deployed to GitHub Pages
 ```
+
+To try local changes in another project before releasing: `pnpm add link:../pat-gui` there, and `pnpm build` here after each change.
+
+The core and engine interop tests run in Node (Three.js-, OGL-, and gl-matrix-shaped objects). The browser tests cover every control and run on the `/tests` page; CI runs the Node tests and the type tests on every push.
+
+## License
+
+[MIT](LICENSE) © Patrick Heng
