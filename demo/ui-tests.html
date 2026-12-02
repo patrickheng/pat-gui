@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%228%22 fill=%22%233459df%22/%3E%3Cpath d=%22M9 12h14M9 20h9%22 stroke=%22white%22 stroke-width=%223%22 stroke-linecap=%22round%22/%3E%3C/svg%3E">
+    <title>pat-gui — UI tests</title>
+    <style>
+      body { margin: 0; padding: 2rem; font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; color: #18181b; }
+      h1 { font-size: 1.25rem; margin: 0 0 1rem; }
+      #summary { font-weight: 600; margin-bottom: 1rem; }
+      #summary.failed { color: #dc2626; }
+      ol { padding-left: 1.5rem; font: 13px/1.6 ui-monospace, monospace; }
+      .fail { color: #dc2626; }
+      .fail pre { margin: .25rem 0 .75rem; white-space: pre-wrap; }
+      /* On screen but invisible: panels only update rows that intersect the viewport. */
+      #sandbox { position: fixed; left: 0; top: 0; width: 320px; opacity: 0; pointer-events: none; }
+    </style>
+  </head>
+  <body>
+    <h1>pat-gui — UI tests</h1>
+    <div id="summary">Running…</div>
+    <ol id="results"></ol>
+    <div id="sandbox"></div>
+    <script type="module" src="../demo/ui-tests.js"></script>
+  </body>
+</html>
