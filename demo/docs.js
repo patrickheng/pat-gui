@@ -2,14 +2,14 @@
 // `schema` is passed to createControls and mounted as a small inline panel next to the code.
 import {
   bezier, button, color, folder, fps, interval, knob, list, mat3, mat4, monitor,
-  number, quat, radio, select, separator, tabs, text, toggle, vec2, vec3,
+  number, quat, radio, select, separator, spring, ease, tabs, text, toggle, vec2, vec3,
 } from '../dist/index.js'
 
 export const sections = [
   // Getting started ---------------------------------------------------------
   {
     category: 'Getting started', id: 'overview', title: 'Overview',
-    body: `<p>Creative Controls is a typed control panel for creative development, in the spirit of Tweakpane. You declare parameters once; your code reads them as plain, typed values; a floating panel edits them while you work.</p>
+    body: `<p>pat-gui is a typed control panel for creative development, in the spirit of Tweakpane. You declare parameters once; your code reads them as plain, typed values; a floating panel edits them while you work.</p>
       <ul>
         <li><strong>One declaration.</strong> Defaults, ranges, and UI hints live together. Plain literals are inferred.</li>
         <li><strong>Plain values.</strong> No framework, no DOM in the core. Use the values in CSS, GSAP, canvas, or WebGL.</li>
@@ -86,7 +86,31 @@ if (import.meta.env.DEV) mountPanel(scene, { persist: true, toggleKey: 'g' })`,
 controls.values.motion.speed          // 1, typed as number
 controls.get('motion.speed')
 controls.set('motion.speed', 2)       // validated
-controls.reset('motion')              // a group, or everything without a path`,
+controls.reset('motion')              // a group, one value, or everything without a path`,
+  },
+  {
+    category: 'Core concepts', id: 'runtime', title: 'Add and remove at runtime',
+    body: `<p>Like Tweakpane, controls can come and go after creation: <code>add</code> takes anything a schema accepts, folders included; <code>remove</code> deletes the control and its value; <code>update</code> changes a label, a range, options, or a condition. A mounted panel follows at once and keeps open folders, tabs, and scroll. Added values are untyped: read them with <code>get</code>.</p>`,
+    code: `scene.add('lights.key', number(1, { min: 0, max: 4 }))
+scene.add('debug', { wireframe: false }, { before: 'motion' })
+scene.update('speed', { max: 10, label: 'Speed (fast)' })   // a value outside is moved inside
+scene.remove('debug')
+
+scene.get('lights.key')                                     // 1
+scene.onSchemaChange(({ type, path }) => console.log(type, path))`,
+    schema: () => ({ add: button('Add a light'), remove: button('Remove the last one'), lights: folder({}, { open: true }) }),
+    live: (controls) => {
+      let count = 0
+      controls.onAction('add', () => {
+        count++
+        controls.add(`lights.light${count}`, number(1, { min: 0, max: 4, label: `Light ${count}` }))
+      })
+      controls.onAction('remove', () => {
+        if (count === 0) return
+        controls.remove(`lights.light${count}`)
+        count--
+      })
+    },
   },
   {
     category: 'Core concepts', id: 'events', title: 'Events and actions',
@@ -191,6 +215,38 @@ easing: bezier([0.2, 0.8, 0.2, 1]),       // use as cubic-bezier(x1, y1, x2, y2)
     schema: () => ({ band: interval([0.25, 0.75], { min: 0, max: 1 }), easing: bezier([0.2, 0.8, 0.2, 1]) }),
   },
   {
+    category: 'Controls', id: 'spring', title: 'Spring',
+    body: `<p>A spring as plain <code>{ stiffness, damping, mass }</code>, the parameters of Motion, Popmotion, and most physics springs (react-spring calls them tension and friction). The panel edits it on its response curve: drag left and right for stiffness, up and down for bounce (the legend shows on hover, and the fields being driven light up); scrub or type exact values, mass included, at the top. ▶ replays the motion, a ball rising to its target, until paused. Folded, it shows the curve in small. <code>springAt</code> and <code>springDuration</code> give you the same curve in code, for example to build a CSS <code>linear()</code> easing.</p>`,
+    code: `bounce: spring({ stiffness: 300, damping: 18 }),
+
+// Motion
+animate(element, { x: 100 }, { type: 'spring', ...controls.values.bounce })
+// react-spring
+const { stiffness, damping, mass } = controls.values.bounce
+useSpring({ x: 100, config: { tension: stiffness, friction: damping, mass } })
+// CSS, without a library
+const time = springDuration(bounce)
+const easing = \`linear(\${Array.from({ length: 40 }, (_, i) => springAt(bounce, i / 39 * time)).join()})\``,
+    schema: () => ({ bounce: spring({ stiffness: 300, damping: 18 }) }),
+  },
+  {
+    category: 'Controls', id: 'ease', title: 'Ease',
+    body: `<p>Eases edited on their curve, as a string. The menu picks <strong>power</strong>, <strong>elastic</strong>, or <strong>back</strong>, and <code>in</code>, <code>out</code>, or <code>inOut</code>.</p>
+      <ul>
+        <li><strong>Power</strong>: drag up and down for strength, continuous (2 is GSAP's <code>power2</code>, a cubic). In <code>inOut</code>, drag left and right to make the start softer than the end, or the reverse; the two halves join smoothly.</li>
+        <li><strong>Elastic</strong>: up and down for amplitude, left and right for period. <strong>Back</strong>: up and down for overshoot.</li>
+      </ul>
+      <p>Whole-number symmetric powers, elastic, and back are native GSAP strings. <code>easeFn(value)</code> turns any value into a function for GSAP, Motion, or your own code.</p>`,
+    code: `reveal: ease('power2.out'),
+settle: ease('power.inOut(1, 3)'),   // soft start, strong end
+pop: ease('elastic.out(1, 0.3)'),
+
+gsap.to(card, { y: 0, ease: controls.values.pop })           // native string
+gsap.to(card, { y: 0, ease: easeFn(controls.values.settle) }) // any value
+easeAt(controls.values.reveal, 0.5)                            // without GSAP`,
+    schema: () => ({ reveal: ease('power2.out'), settle: ease('power.inOut(1, 3)'), pop: ease('elastic.out(1, 0.3)') }),
+  },
+  {
     category: 'Controls', id: 'monitors', title: 'Monitors',
     body: `<p>Read-only values your code updates; the panel samples them as text, a graph, or a log. They are not saved in presets.</p>`,
     code: `frame: fps(),
@@ -292,6 +348,7 @@ onBeforeUnmount(() => panel?.dispose())`,
       <tr><td><code>title</code></td><td>from the id</td><td></td></tr>
       <tr><td><code>container</code></td><td>—</td><td>Inline in an element. Without it, the panel floats and scrolls.</td></tr>
       <tr><td><code>position</code></td><td><code>'top-right'</code></td><td>Any corner.</td></tr>
+      <tr><td><code>margin</code></td><td><code>12</code></td><td>Space to the window edges, or <code>{ top: 64 }</code> under a fixed header.</td></tr>
       <tr><td><code>width</code></td><td><code>280</code></td><td>Pixels.</td></tr>
       <tr><td><code>expanded</code>, <code>visible</code></td><td><code>true</code></td><td></td></tr>
       <tr><td><code>persist</code></td><td><code>false</code></td><td><code>true</code> or a storage key.</td></tr>
@@ -308,8 +365,10 @@ panel.dispose()`,
     category: 'Panel', id: 'interaction', title: 'Interaction',
     body: `<ul>
       <li>Drag a value to adjust it, or click it to type. <kbd>Shift</kbd> ×10, <kbd>Alt</kbd> ×0.1, with the pointer or the arrow keys.</li>
-      <li>Click the title to collapse the panel; drag it to move it.</li>
-      <li>Click the label of a list or matrix to fold it.</li>
+      <li>Double-click a label to restore that value's default; on a spring or ease, double-click the curve.</li>
+      <li>Springs and eases: drag the curve (the legend on hover names each direction), use the arrow keys, or type exact values at the top. ▶ replays the motion until paused; one plays at a time.</li>
+      <li>Click the title to collapse the panel. Drag it to float the panel anywhere, or throw it: it glides and stops at the edges. The ⋯ menu moves it to the other side or docks it back.</li>
+      <li>Click the label of a list, matrix, spring, or ease to fold it.</li>
       <li>The ⋯ menu on the panel, each folder, and each tab copies, pastes, exports, imports, or resets that group.</li>
     </ul>`,
   },

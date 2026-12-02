@@ -13,8 +13,15 @@
  *   screen; a panel edit only re-renders the views of its own path; long lists show 100 rows first.
  * - Edits go through `commit()` → `controls.set()`, so the store validates everything; invalid input
  *   shows a toast instead of throwing.
- * - All listeners use one AbortController; `dispose()` removes the host, stops the frame loop, flushes
- *   a pending save, and unsubscribes.
+ * - `add`, `remove`, and `update` on the store re-render the rows (batched in a microtask, and deferred
+ *   while a pointer is down in the panel or a text field has focus). Open folders, selected tabs,
+ *   unfolded rows, and the scroll position survive the re-render; rows of removed controls stop updating.
+ * - Springs and eases share `curveEditor`: relative drags on the curve, arrow keys, double-click reset,
+ *   and a ▶ preview (one at a time across panels, via `stopPlayback`).
+ * - Listeners of rows use a render AbortController (dropped on re-render); panel listeners use the panel
+ *   one. `dispose()` removes the host, stops the frame loop, flushes a pending save, and unsubscribes.
+ * - Layout: docked to a side (default) or floating. Dragging the header floats the panel; the header
+ *   menu moves it to the other side or docks it back. Persisted with `persist`.
  *
  * Renderers are grouped by control (`renderNumber`, `renderColor`, …). Shared inputs (`numberField`,
  * `pill`, `knob`, `drag`, `trackPointer`) are below them; styles are at the end of the file.
@@ -29,7 +36,15 @@ import {
   quatToEuler,
   degrees,
   radians,
+  springAt,
+  springDuration,
+  easeAt,
+  easeAxes,
+  parseEase,
+  formatEase,
   type Axis,
+  type EaseNode,
+  type EaseSpec,
   type BezierNode,
   type ChoiceNode,
   type ColorNode,
@@ -45,6 +60,9 @@ import {
   type NumberNode,
   type PointNode,
   type Schema,
+  type SchemaChange,
+  type SpringNode,
+  type SpringValue,
   type TabsNode,
   type TextNode,
 } from './index.js'
@@ -55,6 +73,8 @@ export type PanelOptions = {
   /** Render inside this element instead of floating over the page. */
   container?: HTMLElement
   position?: 'top-right' | 'top-left' | 'bottom-right' | 'bottom-left'
+  /** Space kept between a floating panel and the window edges, e.g. `{ top: 64 }` under a fixed header. Default 12. */
+  margin?: number | { top?: number; right?: number; bottom?: number; left?: number }
   /** Width in pixels. Default 280. */
   width?: number
   /** Start collapsed with `false`. */
@@ -91,6 +111,7 @@ type RuntimeControls = {
   onChange(listener: (change: { last: boolean }) => void): () => void
   trigger(path: string): void
   check(condition: Condition | undefined): boolean
+  onSchemaChange(listener: (change: SchemaChange) => void): () => void
 }
 /**
  * A small piece of UI that pulls its value every frame. `row` lets the panel skip rows that are off
@@ -116,6 +137,7 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     title = humanize(controls.id.split(/[:/]/).at(-1) ?? controls.id),
     container,
     position = 'top-right',
+    margin = 12,
     width = 280,
     expanded = true,
     visible = true,
@@ -139,6 +161,13 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
   let currentPath: string | undefined
   // Only rows on screen update. Closed folders and hidden pages have no box, so they never intersect.
   const visibleRows = new Set<Element>()
+  // UI state that survives re-renders, by path.
+  const openFolders = new Map<string, boolean>()
+  const activeTabs = new Map<string, number>()
+  const openFolds = new Map<string, boolean>()
+  // Row listeners die with their rows: each re-render aborts the previous render signal.
+  let renderAbort = new AbortController()
+  let renderSignal = anySignal(signal, renderAbort.signal)
   const observer = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       if (entry.isIntersecting) visibleRows.add(entry.target)
@@ -166,6 +195,7 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
   head.append(headToggle, headMenu)
 
   const body = h('div', 'body')
+  body.hidden = !expanded
   const scroller = h('div', 'scroller')
   body.append(scroller)
   const status = h('div', 'status')
@@ -178,14 +208,33 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
   panel.append(head, body, status, fileInput)
   shadow.append(panel)
 
+  const [vertical, horizontal] = position.split('-') as ['top' | 'bottom', 'left' | 'right']
+  const storageKey = typeof persist === 'string' ? persist : `pat-gui:${controls.id}`
+  // Docked panels sit in a corner of their side; floating ones stay where they were dropped.
+  const layout: { side: 'left' | 'right'; floating: boolean; x: number; y: number } = { side: horizontal, floating: false, x: 0, y: 0 }
+  const edges = typeof margin === 'number'
+    ? { top: margin, right: margin, bottom: margin, left: margin }
+    : { top: 12, right: 12, bottom: 12, left: 12, ...margin }
   if (container) {
     host.style.cssText = `display:block;width:100%;max-width:${width}px`
     container.append(host)
   } else {
-    const [vertical, horizontal] = position.split('-') as ['top' | 'bottom', 'left' | 'right']
-    host.style.cssText = `position:fixed;${vertical}:12px;${horizontal}:12px;width:${width}px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);z-index:2147483000;display:flex`
-    panel.style.maxHeight = 'calc(100vh - 24px)'
+    if (persist) {
+      // A saved layout applies only to the same `position` option, and only with valid fields.
+      try {
+        const saved = JSON.parse(localStorage.getItem(`${storageKey}:layout`) ?? '{}') as Record<string, unknown>
+        if (saved.position === position) {
+          if (saved.side === 'left' || saved.side === 'right') layout.side = saved.side
+          if (typeof saved.floating === 'boolean') layout.floating = saved.floating
+          if (Number.isFinite(saved.x) && Number.isFinite(saved.y)) Object.assign(layout, { x: saved.x, y: saved.y })
+        }
+      } catch { /* Ignore unreadable layouts. */ }
+    }
+    const maxHeight = `calc(100vh - ${edges.top + edges.bottom}px)`
+    host.style.cssText = `position:fixed;width:${width}px;max-width:calc(100vw - ${edges.left + edges.right}px);max-height:${maxHeight};z-index:2147483000;display:flex`
+    panel.style.maxHeight = maxHeight
     document.body.append(host)
+    applyLayout()
   }
 
   let isVisible = visible
@@ -195,32 +244,73 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
 
   renderNodes(scroller, controls.nodes)
 
-  // Header: click to collapse, drag to move ---------------------------------
-  on(headToggle, 'click', (event) => { if ((event as MouseEvent).detail === 0) setExpanded(!isExpanded) })
-  on(headMenu, 'click', () => openMenu(headMenu, undefined, title))
-  on(head, 'pointerdown', (event) => {
+  // Header: click to collapse, drag to float and move -------------------------
+  onPanel(headToggle, 'click', (event) => { if ((event as MouseEvent).detail === 0) setExpanded(!isExpanded) })
+  onPanel(headMenu, 'click', () => openMenu(headMenu, undefined, title))
+  onPanel(head, 'pointerdown', (event) => {
     const pointer = event as PointerEvent
     if (!pointer.isPrimary || pointer.button !== 0 || headMenu.contains(pointer.target as globalThis.Node)) return
+    cancelAnimationFrame(glide)
     const start = { x: pointer.clientX, y: pointer.clientY }
     const rect = host.getBoundingClientRect()
     let moved = false
+    // Recent pointer positions, to throw the panel with the speed it had when released.
+    const trail: Array<{ x: number; y: number; t: number }> = []
     const move = (e: PointerEvent) => {
       if (container) return
       if (!moved && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 4) return
       moved = true
       head.classList.add('is-dragging')
-      const left = clamp(rect.left + e.clientX - start.x, 0, window.innerWidth - rect.width)
-      const top = clamp(rect.top + e.clientY - start.y, 0, window.innerHeight - 32)
-      Object.assign(host.style, { left: `${left}px`, top: `${top}px`, right: 'auto', bottom: 'auto' })
+      trail.push({ x: e.clientX, y: e.clientY, t: e.timeStamp })
+      while (trail.length > 2 && e.timeStamp - trail[0]!.t > 80) trail.shift()
+      Object.assign(layout, { floating: true, x: rect.left + e.clientX - start.x, y: rect.top + e.clientY - start.y })
+      applyLayout()
     }
     trackPointer(head, pointer, move, (end) => {
       head.classList.remove('is-dragging')
-      if (!moved && end.type === 'pointerup') setExpanded(!isExpanded)
+      if (!moved) { if (end.type === 'pointerup') setExpanded(!isExpanded); return }
+      const first = trail[0]
+      const last = trail.at(-1)
+      // No throw when the pointer rested before release.
+      const span = first && last ? last.t - first.t : 0
+      if (!first || !last || span <= 0 || end.timeStamp - last.t > 60) { saveLayout(); return }
+      throwPanel(((last.x - first.x) / span) * 1000, ((last.y - first.y) / span) * 1000)
     })
   })
+  if (!container) onPanel(window, 'resize', () => { if (layout.floating) applyLayout() })
+  let glide = 0
+
+  // Runtime add, remove, and update re-render the rows, once per microtask, but never under the
+  // user's hands: while a pointer is down in the panel or a field is being typed in, the re-render
+  // waits (a slider that adds rows keeps dragging). Rows of removed controls stop updating at once.
+  let rebuildPending = false
+  let pressed = false
+  const removed = new Set<string>()
+  // Typing defers; a focused select, checkbox, or button does not (a choice that adds rows shows them).
+  const busy = () => {
+    const active = shadow.activeElement
+    return pressed || (active instanceof HTMLElement && scroller.contains(active) && active.matches('input:not([type=checkbox]):not([type=radio]), textarea'))
+  }
+  const flushRebuild = () => {
+    if (!rebuildPending || signal.aborted || busy()) return
+    rebuildPending = false
+    rebuild()
+  }
+  cleanups.push(controls.onSchemaChange((change) => {
+    if (change.type === 'remove') removed.add(change.path)
+    // An explicit `open` from code wins over the folder state the user left.
+    if (change.type === 'update' && change.keys?.includes('open')) openFolders.delete(change.path)
+    rebuildPending = true
+    queueMicrotask(flushRebuild)
+  }))
+  onPanel(panel, 'pointerdown', () => { pressed = true })
+  const release = () => { pressed = false; queueMicrotask(flushRebuild) }
+  onPanel(window, 'pointerup', release)
+  onPanel(window, 'pointercancel', release)
+  onPanel(window, 'blur', release) // released outside the window
+  onPanel(scroller, 'focusout', () => queueMicrotask(flushRebuild))
 
   // Persistence ---------------------------------------------------------------
-  const storageKey = typeof persist === 'string' ? persist : `pat-gui:${controls.id}`
   if (persist) {
     try {
       const saved = localStorage.getItem(storageKey)
@@ -235,7 +325,7 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
 
   // Toggle key --------------------------------------------------------------
   if (toggleKey) {
-    on(window, 'keydown', (event) => {
+    onPanel(window, 'keydown', (event) => {
       const key = event as KeyboardEvent
       if (key.defaultPrevented || key.repeat || key.isComposing || key.ctrlKey || key.metaKey || key.altKey) return
       if (key.key.toLowerCase() !== toggleKey.toLowerCase()) return
@@ -246,12 +336,12 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     })
   }
 
-  on(scroller, 'scroll', () => closeMenu())
+  onPanel(scroller, 'scroll', () => closeMenu())
   // Close menus on outside clicks; read imported files.
-  on(document, 'pointerdown', (event) => {
+  onPanel(document, 'pointerdown', (event) => {
     if (openedMenu && !event.composedPath().includes(openedMenu.element) && !event.composedPath().includes(openedMenu.anchor)) closeMenu()
   })
-  on(fileInput, 'change', async () => {
+  onPanel(fileInput, 'change', async () => {
     const file = fileInput.files?.[0]
     if (!file) return
     if (file.size > 512_000) { flash('File is too large', true); return }
@@ -271,6 +361,7 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     setExpanded,
     setTheme(next) { panel.dataset.theme = next },
     dispose() {
+      cancelAnimationFrame(glide)
       abort.abort()
       observer.disconnect()
       syncFrame()
@@ -281,6 +372,93 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     },
   }
 
+  function applyLayout(animate = false) {
+    const before = animate ? host.getBoundingClientRect() : undefined
+    const box = host.getBoundingClientRect()
+    panel.classList.toggle('is-floating', layout.floating)
+    if (layout.floating) {
+      layout.x = clamp(layout.x, edges.left, Math.max(edges.left, window.innerWidth - box.width - edges.right))
+      layout.y = clamp(layout.y, edges.top, Math.max(edges.top, window.innerHeight - 32))
+      Object.assign(host.style, { left: `${layout.x}px`, top: `${layout.y}px`, right: 'auto', bottom: 'auto' })
+    } else {
+      Object.assign(host.style, { left: 'auto', right: 'auto', top: 'auto', bottom: 'auto' })
+      host.style[layout.side] = `${edges[layout.side]}px`
+      host.style[vertical] = `${edges[vertical]}px`
+    }
+    if (!before || matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    // FLIP: slide from the old place to the new one with a small overshoot.
+    const after = host.getBoundingClientRect()
+    host.animate(
+      [{ transform: `translate(${before.left - after.left}px, ${before.top - after.top}px)` }, { transform: 'none' }],
+      { duration: 420, easing: 'cubic-bezier(.3, 1.25, .5, 1)' },
+    )
+  }
+  /**
+   * Inertia after a throw: the panel keeps its speed (px/s), slows down with friction, and stops
+   * against the window edges.
+   */
+  function throwPanel(vx: number, vy: number) {
+    const limit = 2400
+    const speed = Math.hypot(vx, vy)
+    if (speed < 150 || matchMedia('(prefers-reduced-motion: reduce)').matches) { saveLayout(); return }
+    if (speed > limit) { vx *= limit / speed; vy *= limit / speed }
+    let time = performance.now()
+    const step = (now: number) => {
+      const dt = Math.min((now - time) / 1000, 1 / 30)
+      time = now
+      const friction = Math.exp(-dt * 7)
+      vx *= friction
+      vy *= friction
+      const wanted = { x: layout.x + vx * dt, y: layout.y + vy * dt }
+      Object.assign(layout, wanted)
+      applyLayout()
+      // An edge stops that axis.
+      if (layout.x !== wanted.x) vx = 0
+      if (layout.y !== wanted.y) vy = 0
+      if (Math.hypot(vx, vy) < 12) { saveLayout(); return }
+      glide = requestAnimationFrame(step)
+    }
+    glide = requestAnimationFrame(step)
+  }
+  function saveLayout() {
+    if (!persist) return
+    try { localStorage.setItem(`${storageKey}:layout`, JSON.stringify({ ...layout, position })) } catch { /* Storage full or blocked. */ }
+  }
+  function moveTo(side: 'left' | 'right') {
+    layout.side = side
+    if (layout.floating) layout.x = side === 'left' ? edges.left : window.innerWidth - host.offsetWidth - edges.right
+    applyLayout(true)
+    saveLayout()
+  }
+  function setFloating(floating: boolean) {
+    const rect = host.getBoundingClientRect()
+    Object.assign(layout, { floating, x: rect.left - (floating ? 24 * (layout.side === 'right' ? 1 : -1) : 0), y: rect.top + (floating ? 24 : 0) })
+    applyLayout(true)
+    saveLayout()
+  }
+
+  function isRemoved(path: string) {
+    for (const gone of removed) if (path === gone || path.startsWith(`${gone}.`)) return true
+    return false
+  }
+
+  /** Re-render every row from `controls.nodes`, keeping open folders, tabs, folds, and the scroll position. */
+  function rebuild() {
+    removed.clear()
+    closeMenu()
+    const top = scroller.scrollTop
+    renderAbort.abort()
+    renderAbort = new AbortController()
+    renderSignal = anySignal(signal, renderAbort.signal)
+    views.length = 0
+    observer.disconnect()
+    visibleRows.clear()
+    panel.querySelectorAll('.popover').forEach((popover) => popover.remove())
+    scroller.replaceChildren()
+    renderNodes(scroller, controls.nodes)
+    scroller.scrollTop = top
+  }
+
   function setVisible(next: boolean) {
     isVisible = next
     host.hidden = !next
@@ -288,7 +466,12 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     syncFrame()
   }
   function setExpanded(next: boolean) {
+    if (!next) {
+      if (body.contains(shadow.activeElement)) headToggle.focus({ preventScroll: true })
+      if (openedMenu && body.contains(openedMenu.anchor)) closeMenu()
+    }
     isExpanded = next
+    body.hidden = !next
     panel.classList.toggle('is-collapsed', !next)
     headToggle.setAttribute('aria-expanded', String(next))
     syncFrame()
@@ -309,6 +492,7 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     frame = undefined
     for (const view of views) {
       if (!view.always && view.row && !visibleRows.has(view.row)) continue
+      if (removed.size && view.path && isRemoved(view.path)) continue
       try { view.update(now) } catch (error) {
         if (!failed.has(view)) console.error(`[pat-gui] ${controls.id}: a control failed to update`, error)
         failed.add(view)
@@ -351,12 +535,14 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
         case 'list': parent.append(renderList(node)); break
         case 'interval': parent.append(renderInterval(node)); break
         case 'bezier': parent.append(renderBezier(node)); break
+        case 'spring': parent.append(renderSpring(node)); break
+        case 'ease': parent.append(renderEase(node)); break
         case 'monitor': parent.append(renderMonitor(node)); break
       }
     }
   }
 
-  function row(label: string, node: { path?: string; hint?: string; hidden?: Condition; disabled?: Condition }, wide = false) {
+  function row(label: string, node: { path?: string; type?: string; hint?: string; hidden?: Condition; disabled?: Condition }, wide = false) {
     const root = h('div', 'item')
     currentRow = root
     currentPath = node.path
@@ -369,6 +555,16 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     if (!wide) {
       if (node.hint) text.title = node.hint
       line.append(text)
+    }
+    // Double-click a label to restore the default value.
+    const resettable = node.path !== undefined && 'default' in node && node.type !== 'monitor'
+    if (resettable) {
+      on(text, 'dblclick', () => {
+        run(() => controls.reset(node.path), `${label} reset`)
+        root.classList.remove('is-reset')
+        void root.offsetWidth
+        root.classList.add('is-reset')
+      })
     }
     line.append(value)
     root.append(line)
@@ -390,9 +586,11 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     }
     /**
      * Fold a tall control: the label toggles it, and a one-line summary stands in while folded.
-     * `build` creates the content on first open, so folded controls cost no DOM.
+     * `build` creates the content on first open, so folded controls cost no DOM. `show` draws the
+     * summary itself (e.g. a small curve); `summary` is then only its change key.
      */
-    const fold = (open: boolean, summary: () => string, build: () => void) => {
+    const fold = (initial: boolean, summary: () => string, build: () => void, show?: (element: HTMLElement, text: string) => void) => {
+      let open = node.path === undefined ? initial : openFolds.get(node.path) ?? initial
       let built = false
       const toggle = button('label fold', chevron(), h('span', '', label))
       if (node.hint) toggle.title = node.hint
@@ -401,6 +599,7 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
       line.append(folded)
       const set = (next: boolean) => {
         open = next
+        if (node.path !== undefined) openFolds.set(node.path, open)
         if (open && !built) {
           built = true
           const context = [currentRow, currentPath] as const
@@ -416,17 +615,20 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
       }
       on(toggle, 'click', () => set(!open))
       on(folded, 'click', () => set(true))
-      watch(summary, (textValue) => { folded.textContent = textValue as string })
+      watch(summary, (textValue) => { if (show) show(folded, textValue as string); else folded.textContent = textValue as string })
       set(open)
     }
-    return { root, value, expand, fold }
+    /** Give the value the whole width, under the label (tall editors). */
+    const full = () => line.classList.add('full')
+    return { root, value, expand, fold, full }
   }
 
   function renderFolder(node: FolderNode) {
-    const root = h('div', node.open ? 'folder is-open' : 'folder')
+    const startOpen = openFolders.get(node.path) ?? node.open
+    const root = h('div', startOpen ? 'folder is-open' : 'folder')
     const folderHead = h('div', 'folder-head')
     const toggle = button('folder-toggle', chevron(), h('span', '', node.title))
-    toggle.setAttribute('aria-expanded', String(node.open))
+    toggle.setAttribute('aria-expanded', String(startOpen))
     const menu = iconButton(dots(), `${node.title} options`)
     folderHead.append(toggle, menu)
     const folderBody = h('div', 'folder-body')
@@ -442,12 +644,13 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     }
     on(toggle, 'click', () => {
       const open = root.classList.toggle('is-open')
+      openFolders.set(node.path, open)
       toggle.setAttribute('aria-expanded', String(open))
       if (open) render()
     })
     on(menu, 'click', () => openMenu(menu, node.path, node.title))
     if (node.hidden !== undefined) addView({ update() { root.hidden = controls.check(node.hidden) }, row: undefined }, true)
-    if (node.open) render()
+    if (startOpen) render()
     return root
   }
 
@@ -459,7 +662,8 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     const menu = iconButton(dots(), 'Tab options')
     bar.append(list, menu)
     root.append(bar)
-    let active = 0
+    let active = -1
+    const moveIndicator = indicator(list, () => tabs[active]?.tab)
     const tabs = node.pages.map((page, index) => {
       const tab = button('tab', page.title)
       tab.setAttribute('role', 'tab')
@@ -479,7 +683,10 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
       return { tab, pageElement, rendered: false }
     })
     const select = (index: number) => {
+      // Pages slide in from the side of the tab that was picked.
+      if (active >= 0 && index !== active) root.dataset.direction = index > active ? 'next' : 'previous'
       active = index
+      activeTabs.set(node.path, index)
       // Pages render on first selection.
       const page = tabs[index]
       if (page && !page.rendered) {
@@ -491,12 +698,13 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
         tab.tabIndex = i === index ? 0 : -1
         pageElement.hidden = i !== index
       })
+      moveIndicator()
     }
     on(menu, 'click', () => {
       const page = node.pages[active]
       if (page) openMenu(menu, page.path, page.title)
     })
-    select(0)
+    select(Math.min(activeTabs.get(node.path) ?? 0, node.pages.length - 1))
     return root
   }
 
@@ -583,8 +791,10 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
       return option
     })
     value.append(group)
+    const moveIndicator = indicator(group, () => buttons.find((option) => option.getAttribute('aria-checked') === 'true'))
     watch(() => controls.get(node.path), (current) => {
       node.choices.forEach(([, choice], i) => buttons[i]?.setAttribute('aria-checked', String(Object.is(choice, current))))
+      moveIndicator()
     })
     return root
   }
@@ -956,6 +1166,317 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     return root
   }
 
+  /**
+   * Spring: edited on its response curve (released from 0 towards 1). Drag the curve: left and right
+   * for stiffness (log scale), up and down for damping (up is bouncier). Mass and exact values are in
+   * the small fields. Folds to a small curve and its settle time.
+   */
+  function renderSpring(node: SpringNode) {
+    const { root, value, fold, full } = row(node.label, node)
+    full()
+    const get = () => controls.get(node.path) as SpringValue
+    // Settle time, cached per parameters: the fold summary is read every frame.
+    let cachedKey = ''
+    let cachedTime = 0
+    const settle = (current: SpringValue) => {
+      const key = `${current.stiffness},${current.damping},${current.mass}`
+      if (key !== cachedKey) { cachedKey = key; cachedTime = springDuration(current) }
+      return cachedTime
+    }
+    const key = () => { const current = get(); return `${current.stiffness},${current.damping},${current.mass}` }
+    const curve = () => { const current = get(); return { at: (t: number) => springAt(current, t), duration: Math.max(settle(current), 0.25) } }
+    fold(true, key, () => {
+      const write = (next: Partial<SpringValue>, last: boolean) => {
+        const current = get()
+        const fit = (field: keyof SpringValue, input: number) => snap(clamp(input, node[field].min, node[field].max), node[field])
+        commit(node.path, {
+          stiffness: fit('stiffness', next.stiffness ?? current.stiffness),
+          damping: fit('damping', next.damping ?? current.damping),
+          mass: fit('mass', next.mass ?? current.mass),
+        }, last)
+      }
+      const field = (name: 'stiffness' | 'damping' | 'mass', prefix: string) => {
+        const element = numberField(`${node.label} ${name}`, node[name], () => get()[name], (next, last) => write({ [name]: next }, last), { prefix, trim: true })
+        element.title = humanize(name)
+        return element
+      }
+      const stiffness = field('stiffness', 'stiff')
+      const damping = field('damping', 'damp')
+      const mass = field('mass', 'mass')
+      let base = get()
+      const editor = curveEditor(value, node.label, {
+        fields: [stiffness, damping, mass],
+        axes: { x: stiffness, y: damping },
+        legend: ['softer', 'stiffer', 'bouncier', 'calmer'],
+        start: () => { base = { ...get() } },
+        // 120px to the right doubles the stiffness; 60px up roughly halves the damping. Damping uses
+        // a log scale offset by 0.5, so it moves smoothly from 0 and a press never jumps.
+        drag: (dx, dy, last) => write({
+          stiffness: base.stiffness * 2 ** (dx / 120),
+          damping: (base.damping + 0.5) * 2 ** (dy / 60) - 0.5,
+        }, last),
+        step: (x, y, scale) => {
+          const current = get()
+          const factor = 1.1 ** scale
+          if (x) write({ stiffness: current.stiffness * factor ** x }, true)
+          else write({ damping: (current.damping + 0.5) * factor ** y - 0.5 }, true)
+        },
+        reset: () => run(() => controls.reset(node.path), `${node.label} reset`),
+      })
+      editor.watch(key, curve, () => `${curve().duration.toFixed(2)} s`)
+    }, (element) => showCurve(element, curve(), get(), `${curve().duration.toFixed(2)} s`, (v) => `stiffness ${v.stiffness} · damping ${v.damping} · mass ${v.mass}`))
+    return root
+  }
+
+  /**
+   * Eases, edited on their curve; the value is the ease string. The menu picks the family and
+   * direction. Power: drag up and down for strength; in inOut, left and right move the strength
+   * between the start and the end. Elastic: up and down for amplitude, left and right for period.
+   * Back: up and down for overshoot.
+   */
+  function renderEase(node: EaseNode) {
+    const { root, value, fold, full } = row(node.label, node)
+    full()
+    const get = () => controls.get(node.path) as string
+    const spec = () => parseEase(get())!
+    const curve = () => { const current = spec(); return { at: (t: number) => easeAt(current, t), duration: 1 } }
+    fold(true, get, () => {
+      const write = (next: Partial<EaseSpec>, last: boolean) => {
+        const merged = { ...spec(), ...next }
+        for (const name of ['power', 'outPower', 'amplitude', 'period', 'overshoot'] as const)
+          merged[name] = snap(clamp(merged[name], easeAxes[name].min, easeAxes[name].max), easeAxes[name])
+        commit(node.path, formatEase(merged), last)
+      }
+      const kind = document.createElement('select')
+      kind.className = 'curve-select mono'
+      kind.setAttribute('aria-label', `${node.label} type`)
+      for (const family of ['power', 'elastic', 'back'] as const) for (const direction of ['in', 'out', 'inOut'] as const) {
+        const option = document.createElement('option')
+        option.value = option.textContent = `${family}.${direction}`
+        kind.append(option)
+      }
+      on(kind, 'change', () => {
+        const [family, direction] = kind.value.split('.') as [EaseSpec['family'], EaseSpec['direction']]
+        const current = spec()
+        // From an uneven inOut, "out" keeps the end's strength; "in" keeps the start's.
+        const power = current.direction === 'inOut' && direction === 'out' ? current.outPower : current.power
+        write({ family, direction, power, outPower: direction === 'inOut' ? current.outPower : power }, true)
+      })
+      const field = (name: keyof typeof easeAxes, prefix: string) => {
+        const element = numberField(`${node.label} ${name}`, easeAxes[name], () => spec()[name], (next, last) => write({ [name]: next }, last), { prefix, trim: true })
+        element.title = humanize(name)
+        return element
+      }
+      const power = field('power', 'power')
+      const outPower = field('outPower', 'out')
+      const amplitude = field('amplitude', 'amp')
+      const period = field('period', 'period')
+      const overshoot = field('overshoot', 'over')
+      let base = spec()
+      const editor = curveEditor(value, node.label, {
+        fields: [kind, power, outPower, amplitude, period, overshoot],
+        axes: {},
+        legend: ['', '', '', ''],
+        start: () => { base = spec() },
+        drag: (dx, dy, last) => {
+          if (base.family === 'elastic') write({ period: base.period * 2 ** (dx / 120), amplitude: base.amplitude * 2 ** (-dy / 80) }, last)
+          else if (base.family === 'back') write({ overshoot: base.overshoot - dy / 30 }, last)
+          else if (base.direction === 'inOut') {
+            // Up and down: both halves; left and right: strength moves from the start to the end.
+            const both = -dy / 40
+            write({ power: base.power + both - dx / 60, outPower: base.outPower + both + dx / 60 }, last)
+          } else write({ power: base.power - dy / 40 }, last)
+        },
+        step: (x, y, scale) => {
+          const current = spec()
+          const factor = 1.1 ** scale
+          if (current.family === 'back') write({ overshoot: current.overshoot - y * 0.1 * scale }, true)
+          else if (current.family === 'elastic') write(x ? { period: current.period * factor ** x } : { amplitude: current.amplitude * factor ** -y }, true)
+          else if (current.direction === 'inOut' && x) write({ power: current.power - x * 0.1 * scale, outPower: current.outPower + x * 0.1 * scale }, true)
+          else write({ power: current.power - y * 0.1 * scale, outPower: current.outPower - y * 0.1 * scale }, true)
+        },
+        reset: () => run(() => controls.reset(node.path), `${node.label} reset`),
+      })
+      editor.watch(get, curve, () => '', () => {
+        const current = spec()
+        kind.value = `${current.family}.${current.direction}`
+        const isPower = current.family === 'power'
+        const split = isPower && current.direction === 'inOut'
+        power.hidden = !isPower
+        power.querySelector('.prefix')!.textContent = split ? 'in' : 'power'
+        outPower.hidden = !split
+        amplitude.hidden = period.hidden = current.family !== 'elastic'
+        overshoot.hidden = current.family !== 'back'
+        if (current.family === 'elastic') editor.setAxes({ x: period, y: amplitude }, ['faster', 'slower', 'more', 'less'])
+        else if (current.family === 'back') editor.setAxes({ y: overshoot }, ['', '', 'more', 'less'])
+        else if (split) editor.setAxes({ x: outPower, y: power }, ['stronger in', 'stronger out', 'stronger', 'softer'])
+        else editor.setAxes({ y: power }, ['', '', 'stronger', 'softer'])
+      })
+    }, (element) => showCurve(element, curve(), undefined, get()))
+    return root
+  }
+
+  /** The folded summary of a curve: a small drawing of it, then a caption. */
+  function showCurve(element: HTMLElement, { at, duration }: { at: (t: number) => number; duration: number }, value: SpringValue | undefined, caption: string, describe?: (value: SpringValue) => string) {
+    const samples = Array.from({ length: 41 }, (_, i) => at((i / 40) * duration))
+    const high = Math.max(1, ...samples) * 1.08
+    const low = Math.min(0, ...samples)
+    const points = samples.map((position, i) => `${i} ${(11 - ((position - low) / (high - low)) * 10).toFixed(2)}`).join('L')
+    const spark = svg('0 0 40 12', `<path d="M${points}"/>`)
+    spark.setAttribute('preserveAspectRatio', 'none')
+    element.classList.add('curve-summary')
+    if (value && describe) element.title = describe(value)
+    element.replaceChildren(spark, h('span', '', caption))
+  }
+
+  /**
+   * The curve editor behind springs and eases: the curve, small value fields on top, a ▶ button that
+   * replays the motion (a ball rises in the lane on the right; one plays at a time), an axis legend on
+   * hover, and relative dragging on the curve. The fields an axis drives light up while dragging.
+   */
+  function curveEditor(value: HTMLElement, label: string, options: {
+    fields: HTMLElement[]
+    axes: { x?: HTMLElement; y?: HTMLElement }
+    legend: [left: string, right: string, up: string, down: string]
+    start(): void
+    drag(dx: number, dy: number, last: boolean): void
+    /** Arrow keys: one of x or y is ±1; `scale` is 10 with Shift, 0.1 with Alt, else 1. */
+    step(x: number, y: number, scale: number): void
+    /** Double-click: back to the default. */
+    reset(): void
+  }) {
+    const graph = h('div', 'curve')
+    graph.tabIndex = 0
+    graph.setAttribute('role', 'group')
+    graph.setAttribute('aria-label', `${label}: drag the curve or use the arrow keys`)
+    const plot = svg('0 0 100 40', '<path class="curve-target"/><path class="curve-line"/><line class="curve-head" y1="0" y2="40"/>')
+    plot.setAttribute('preserveAspectRatio', 'none')
+    const fields = h('div', 'curve-fields', ...options.fields)
+    const play = button('curve-play', svg('0 0 12 12', '<path class="icon-play" d="M4 2.5v7l5.5-3.5z"/><path class="icon-pause" d="M3.25 2.5h2v7h-2zM6.75 2.5h2v7h-2z"/>'))
+    play.setAttribute('aria-label', `Play ${label}`)
+    play.setAttribute('aria-pressed', 'false')
+    const lane = h('div', 'curve-lane')
+    const ball = h('div', 'curve-ball')
+    lane.append(ball)
+    const caption = h('span', 'curve-caption')
+    const legend = h('div', 'curve-legend', h('span'), h('span'))
+    const area = h('div', 'curve-area', plot, legend, caption)
+    graph.append(fields, play, area, lane)
+    value.append(graph)
+    let axes = options.axes
+    /** What dragging drives: the fields that light up, and the legend shown on hover. */
+    const setAxes = (next: { x?: HTMLElement; y?: HTMLElement }, words: [string, string, string, string]) => {
+      axes = next
+      const [toLeft, toRight, toUp, toDown] = words
+      legend.children[0]!.textContent = next.x ? `← ${toLeft} · ${toRight} →` : ''
+      legend.children[1]!.textContent = next.y ? `↑ ${toUp} · ${toDown} ↓` : ''
+    }
+    setAxes(options.axes, options.legend)
+
+    // Drag anywhere but the fields and the button. Relative, so a click never jumps.
+    on(graph, 'pointerdown', (event) => {
+      const pointer = event as PointerEvent
+      if (!pointer.isPrimary || pointer.button !== 0 || !area.contains(pointer.target as globalThis.Node)) return
+      pointer.preventDefault()
+      graph.focus({ preventScroll: true })
+      const start = { x: pointer.clientX, y: pointer.clientY }
+      options.start()
+      let moved = false
+      // The last scaled offset: the release commits exactly what was shown, Shift or Alt included.
+      let offset = { x: 0, y: 0 }
+      graph.classList.add('is-active')
+      axes.x?.classList.add('is-driven')
+      axes.y?.classList.add('is-driven')
+      trackPointer(graph, pointer, (e) => {
+        moved = true
+        const speed = e.shiftKey ? 3 : e.altKey ? 0.25 : 1
+        offset = { x: (e.clientX - start.x) * speed, y: (e.clientY - start.y) * speed }
+        options.drag(offset.x, offset.y, false)
+      }, () => {
+        graph.classList.remove('is-active')
+        axes.x?.classList.remove('is-driven')
+        axes.y?.classList.remove('is-driven')
+        if (moved) options.drag(offset.x, offset.y, true)
+      })
+    })
+    // Double-click the curve to restore the default (the label folds, so it cannot reset here).
+    on(area, 'dblclick', () => {
+      options.reset()
+      graph.classList.remove('is-reset')
+      void graph.offsetWidth
+      graph.classList.add('is-reset')
+    })
+    on(graph, 'keydown', (event) => {
+      const key = event as KeyboardEvent
+      if (key.target !== graph) return
+      const moves: Record<string, [number, number]> = { ArrowRight: [1, 0], ArrowLeft: [-1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }
+      const move = moves[key.key]
+      if (!move || (move[0] && !axes.x)) return
+      key.preventDefault()
+      options.step(move[0], move[1], modifier(key))
+    })
+
+    // Playback: one curve plays at a time, in a loop, until paused.
+    let playing = false
+    let started = 0
+    let at: (t: number) => number = () => 0
+    let duration = 1
+    let low = 0
+    let high = 1
+    const height = (position: number) => 38 - ((position - low) / (high - low)) * 34
+    const stop = () => {
+      playing = false
+      graph.classList.remove('is-playing')
+      play.setAttribute('aria-pressed', 'false')
+      play.setAttribute('aria-label', `Play ${label}`)
+      if (stopPlayback === stop) stopPlayback = undefined
+    }
+    on(play, 'click', () => {
+      if (playing) { stop(); return }
+      stopPlayback?.()
+      stopPlayback = stop
+      playing = true
+      started = performance.now()
+      graph.classList.add('is-playing')
+      play.setAttribute('aria-pressed', 'true')
+      play.setAttribute('aria-label', `Pause ${label}`)
+    })
+    renderSignal.addEventListener('abort', stop, { once: true })
+    const head = plot.querySelector<SVGLineElement>('.curve-head')!
+    addView({
+      update(now) {
+        if (!playing || value.hidden) return
+        // Run for the duration, rest a moment, start again.
+        const t = Math.min(((now - started) / 1000) % (duration + 0.6), duration)
+        const x = String((t / duration) * 100)
+        head.setAttribute('x1', x)
+        head.setAttribute('x2', x)
+        ball.style.top = `${(height(at(t)) / 40) * 100}%`
+      },
+    })
+
+    return {
+      setAxes,
+      /** Redraw when `key` changes. `after` syncs other parts (fields shown, selects). */
+      watch(key: () => unknown, curve: () => { at: (t: number) => number; duration: number }, text: () => string, after?: () => void) {
+        watch(key, () => {
+          ;({ at, duration } = curve())
+          const samples = Array.from({ length: 101 }, (_, i) => at((i / 100) * duration))
+          low = Math.min(0, ...samples)
+          high = Math.max(1, ...samples) * 1.06
+          plot.querySelector('.curve-line')!.setAttribute('d', `M${samples.map((position, i) => `${i} ${height(position).toFixed(2)}`).join('L')}`)
+          plot.querySelector('.curve-target')!.setAttribute('d', `M0 ${height(1).toFixed(2)}H100`)
+          lane.style.setProperty('--target', `${(height(1) / 40) * 100}%`)
+          lane.style.setProperty('--start', `${(height(0) / 40) * 100}%`)
+          if (!playing) ball.style.top = `${(height(0) / 40) * 100}%`
+          caption.textContent = text()
+          started = performance.now()
+          after?.()
+        })
+      },
+    }
+  }
+
   function renderMonitor(node: MonitorNode) {
     const { root, value } = row(node.label, node)
     const get = () => controls.get(node.path)
@@ -1123,21 +1644,41 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     input.spellcheck = false
     input.tabIndex = -1
     input.setAttribute('aria-label', label)
-    root.append(fill, input)
-    if (extra.unit) root.append(h('span', 'unit', extra.unit))
+    // Text and unit sit in their own box, scaled back while the pill stretches so they never distort.
+    const text = h('span', 'pill-text', input)
+    const unit = extra.unit ? h('span', 'unit', extra.unit) : undefined
+    if (unit) text.append(unit)
+    root.append(fill, text)
+    // The input is as wide as its text (monospace, so 1ch per character): editing highlights the
+    // number only, and the handle can tell when it would sit under the text.
+    const fit = () => { input.style.width = `${Math.max(input.value.length, 1) + 0.5}ch` }
+    let measured = 0
+    const avoidText = () => {
+      measured = fill.offsetWidth
+      if (measured === 0) return
+      const handle = measured - 7
+      const left = input.offsetLeft
+      const right = unit ? unit.offsetLeft + unit.offsetWidth : left + input.offsetWidth
+      root.classList.toggle('is-crowded', handle > left - 6 && handle < right + 6)
+    }
     const range = axis.max - axis.min
     const display = (value: number) => (extra.format ? extra.format(value) : formatNumber(value, axis.step))
 
-    // Rubber band: the stretch grows ever more slowly with the overshoot (like iOS scroll views).
+    // Rubber band: the stretch grows ever more slowly with the overshoot (like iOS scroll views),
+    // up to 12px. The pill thins a little as it stretches; the text is scaled back to stay crisp.
     let stretch = 0
     let side = 1
     let spring = 0
     const deform = (amount: number) => {
       stretch = amount
-      if (Math.abs(amount) < 0.05) { root.style.transform = ''; return }
+      if (Math.abs(amount) < 0.05) { root.style.transform = ''; text.style.transform = ''; return }
       const k = amount / Math.max(root.clientWidth, 1)
+      const sx = 1 + k
+      const sy = clamp(1 - k * 0.8, 0.88, 1.08)
       root.style.transformOrigin = side > 0 ? 'left center' : 'right center'
-      root.style.transform = `scale(${1 + k}, ${clamp(1 - k * 2.4, 0.6, 1.25)})`
+      root.style.transform = `scale(${sx}, ${sy})`
+      text.style.transformOrigin = side > 0 ? 'right center' : 'left center'
+      text.style.transform = `scale(${1 / sx}, ${1 / sy})`
     }
     const release = () => {
       cancelAnimationFrame(spring)
@@ -1184,7 +1725,7 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
         set(snap(value, { ...axis, step: axis.step * (e.altKey ? 0.1 : 1) }), false)
         const overshoot = ((wanted - value) / range) * root.clientWidth
         if (overshoot !== 0) side = Math.sign(overshoot)
-        deform(20 * (1 - 1 / ((Math.abs(overshoot) * 0.55) / 20 + 1)))
+        deform(12 * (1 - 1 / ((Math.abs(overshoot) * 0.3) / 12 + 1)))
       }
       trackPointer(root, pointer, move, (end) => {
         root.classList.remove('is-active')
@@ -1215,19 +1756,25 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
       if (Number.isFinite(parsed)) set(clamp(parsed, axis.min, axis.max), true)
       input.value = display(get())
     })
-    on(input, 'blur', () => { root.classList.remove('is-editing'); input.tabIndex = -1 })
+    on(input, 'input', fit)
+    on(input, 'blur', () => { root.classList.remove('is-editing'); input.tabIndex = -1; fit(); avoidText() })
     let shown = Number.NaN
     const view = {
       update() {
         const current = get()
+        let changed = false
         if (shadow.activeElement !== input) {
-          const text = display(current)
-          if (input.value !== text) input.value = text
+          const label = display(current)
+          if (input.value !== label) { input.value = label; fit(); changed = true }
         }
-        if (current === shown) return
-        shown = current
-        fill.style.width = `${clamp((current - axis.min) / range, 0, 1) * 100}%`
-        root.setAttribute('aria-valuenow', String(current))
+        if (current !== shown) {
+          shown = current
+          fill.style.width = `${clamp((current - axis.min) / range, 0, 1) * 100}%`
+          root.setAttribute('aria-valuenow', String(current))
+          changed = true
+        }
+        // Measure only after a change, or once the row first has a size (e.g. a folder opened).
+        if (changed || measured === 0) avoidText()
       },
     }
     view.update()
@@ -1257,12 +1804,21 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
       dial.classList.add('is-active')
       let previous = { x: pointer.clientX, y: pointer.clientY }
       let accumulated = get()
+      let atLimit = accumulated <= axis.min || accumulated >= axis.max
       const move = (e: PointerEvent) => {
         // 160px of travel covers the whole range.
         const delta = (e.clientX - previous.x) - (e.clientY - previous.y)
         previous = { x: e.clientX, y: e.clientY }
         accumulated = clamp(accumulated + (delta / 160) * (axis.max - axis.min) * modifier(e), axis.min, axis.max)
         set(snap(accumulated, { ...axis, step: axis.step * (e.altKey ? 0.1 : 1) }), false)
+        // Bump when an end is reached.
+        const limit = accumulated <= axis.min || accumulated >= axis.max
+        if (limit && !atLimit) {
+          dial.classList.remove('is-limit')
+          void dial.offsetWidth
+          dial.classList.add('is-limit')
+        }
+        atLimit = limit
       }
       const up = () => {
         dial.removeEventListener('pointermove', move)
@@ -1430,6 +1986,12 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     })
     item('Export file…', () => exportFile(path))
     item('Import file…', () => importFile(path))
+    if (path === undefined && !container) {
+      menu.append(h('hr'))
+      const other = layout.side === 'right' ? 'left' : 'right'
+      item(`Move to the ${other}`, () => moveTo(other))
+      item(layout.floating ? 'Dock to the side' : 'Float', () => setFloating(!layout.floating))
+    }
     menu.append(h('hr'))
     item(path ? `Reset ${label}` : 'Reset all', () => run(() => controls.reset(path), path ? `${label} reset` : 'Defaults restored'), true)
 
@@ -1515,9 +2077,53 @@ export function mountPanel<S extends Schema>(typed: Controls<S>, options: PanelO
     flashTimer = setTimeout(() => status.classList.remove('is-visible'), error ? 3200 : 1600)
   }
 
+  /** Listen for the lifetime of the current rows (until the next re-render or dispose). */
   function on(target: EventTarget, type: string, listener: (event: Event) => void) {
+    target.addEventListener(type, listener, { signal: renderSignal })
+  }
+  /** Listen for the lifetime of the panel. */
+  function onPanel(target: EventTarget, type: string, listener: (event: Event) => void) {
     target.addEventListener(type, listener, { signal })
   }
+
+  /**
+   * A highlight that slides, with a small bounce, under the selected child of a tab bar or segmented
+   * control. Returns the function that moves it; it also follows size changes.
+   */
+  function indicator(container: HTMLElement, selected: () => HTMLElement | undefined) {
+    const element = h('div', 'indicator')
+    container.prepend(element)
+    const move = () => {
+      const target = selected()
+      if (!target || target.offsetWidth === 0) return
+      element.style.transform = `translate(${target.offsetLeft}px, ${target.offsetTop}px)`
+      element.style.width = `${target.offsetWidth}px`
+      element.style.height = `${target.offsetHeight}px`
+      // The first placement jumps; later ones animate.
+      if (!element.classList.contains('is-placed')) requestAnimationFrame(() => element.classList.add('is-placed'))
+    }
+    const resize = new ResizeObserver(move)
+    resize.observe(container)
+    renderSignal.addEventListener('abort', () => resize.disconnect(), { once: true })
+    return move
+  }
+}
+
+/** Stops the spring preview that is playing, in any panel: only one plays at a time. */
+let stopPlayback: (() => void) | undefined
+
+/** A signal that aborts when either one does (AbortSignal.any where available). */
+function anySignal(a: AbortSignal, b: AbortSignal): AbortSignal {
+  if ('any' in AbortSignal) return (AbortSignal as unknown as { any(signals: AbortSignal[]): AbortSignal }).any([a, b])
+  const controller = new AbortController()
+  const abort = () => {
+    controller.abort()
+    a.removeEventListener('abort', abort)
+    b.removeEventListener('abort', abort)
+  }
+  a.addEventListener('abort', abort)
+  b.addEventListener('abort', abort)
+  return controller.signal
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,18 +2224,18 @@ const styles = String.raw`
   svg { display: block; width: 100%; height: 100%; }
 
   .panel {
-    --bg: rgb(255 255 255 / .9);
+    --bg: rgb(255 255 255 / .94);
     --surface: #ffffff;
-    --fg: #18181b;
-    --muted: #71717a;
-    --faint: #a1a1aa;
-    --line: rgb(24 24 27 / .08);
-    --input: rgb(24 24 27 / .045);
-    --input-hover: rgb(24 24 27 / .085);
-    --track: rgb(24 24 27 / .12);
-    --accent: #18181b;
-    --pill: rgb(24 24 27 / .09);
-    --pill-active: rgb(24 24 27 / .14);
+    --fg: #111113;
+    --muted: #5f5f69;
+    --faint: #8e8e98;
+    --line: rgb(24 24 27 / .1);
+    --input: rgb(24 24 27 / .065);
+    --input-hover: rgb(24 24 27 / .1);
+    --track: rgb(24 24 27 / .16);
+    --accent: #111113;
+    --pill: rgb(24 24 27 / .12);
+    --pill-active: rgb(24 24 27 / .18);
     --knob: #ffffff;
     --focus: #2563eb;
     --danger: #dc2626;
@@ -1653,17 +2259,17 @@ const styles = String.raw`
     -webkit-font-smoothing: antialiased;
   }
   .panel[data-theme='dark'] {
-    --bg: rgb(24 24 27 / .88); --surface: #27272a; --fg: #f4f4f5; --muted: #a1a1aa; --faint: #71717a;
-    --line: rgb(255 255 255 / .07); --input: rgb(255 255 255 / .055); --input-hover: rgb(255 255 255 / .1);
-    --track: rgb(255 255 255 / .14); --accent: #f4f4f5; --pill: rgb(255 255 255 / .12); --pill-active: rgb(255 255 255 / .18); --knob: #18181b; --focus: #60a5fa;
+    --bg: rgb(20 20 23 / .92); --surface: #2a2a2e; --fg: #fafafa; --muted: #b4b4bd; --faint: #7c7c86;
+    --line: rgb(255 255 255 / .09); --input: rgb(255 255 255 / .075); --input-hover: rgb(255 255 255 / .12);
+    --track: rgb(255 255 255 / .18); --accent: #fafafa; --pill: rgb(255 255 255 / .16); --pill-active: rgb(255 255 255 / .22); --knob: #18181b; --focus: #60a5fa;
     --shadow: 0 0 0 .5px rgb(0 0 0 / .4), 0 12px 40px rgb(0 0 0 / .45);
     color-scheme: dark;
   }
   @media (prefers-color-scheme: dark) {
     .panel[data-theme='auto'] {
-      --bg: rgb(24 24 27 / .88); --surface: #27272a; --fg: #f4f4f5; --muted: #a1a1aa; --faint: #71717a;
-      --line: rgb(255 255 255 / .07); --input: rgb(255 255 255 / .055); --input-hover: rgb(255 255 255 / .1);
-      --track: rgb(255 255 255 / .14); --accent: #f4f4f5; --pill: rgb(255 255 255 / .12); --pill-active: rgb(255 255 255 / .18); --knob: #18181b; --focus: #60a5fa;
+      --bg: rgb(20 20 23 / .92); --surface: #2a2a2e; --fg: #fafafa; --muted: #b4b4bd; --faint: #7c7c86;
+      --line: rgb(255 255 255 / .09); --input: rgb(255 255 255 / .075); --input-hover: rgb(255 255 255 / .12);
+      --track: rgb(255 255 255 / .18); --accent: #fafafa; --pill: rgb(255 255 255 / .16); --pill-active: rgb(255 255 255 / .22); --knob: #18181b; --focus: #60a5fa;
       --shadow: 0 0 0 .5px rgb(0 0 0 / .4), 0 12px 40px rgb(0 0 0 / .45);
       color-scheme: dark;
     }
@@ -1684,14 +2290,14 @@ const styles = String.raw`
   .icon:hover, .icon[aria-expanded='true'] { background: var(--input); color: var(--fg); }
 
   /* Body */
-  .body { display: grid; grid-template-rows: 1fr; min-height: 0; flex: 1 1 auto; transition: grid-template-rows .22s cubic-bezier(.2, .8, .2, 1); }
-  .is-collapsed .body { grid-template-rows: 0fr; }
+  .body { display: grid; grid-template-rows: 1fr; min-height: 0; flex: 1 1 auto; }
   .scroller { min-height: 0; overflow: hidden auto; overscroll-behavior: contain; border-top: 1px solid var(--line); padding: 4px 0 6px; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
-  .is-collapsed .scroller { border-top-color: transparent; }
 
   /* Rows */
   .row { display: grid; grid-template-columns: minmax(0, 36%) minmax(0, 1fr); gap: 8px; align-items: center; min-height: 28px; padding: 2px 10px; }
   .row.wide { grid-template-columns: minmax(0, 1fr); }
+  .row.full { row-gap: 3px; }
+  .row.full > .value { grid-column: 1 / -1; }
   .label { color: var(--muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .label[title] { cursor: help; }
   .value { display: flex; align-items: center; gap: 4px; min-width: 0; }
@@ -1699,13 +2305,14 @@ const styles = String.raw`
   .pill { position: relative; display: flex; align-items: center; flex: 1; min-width: 0; height: 22px; border-radius: 11px; overflow: hidden; background: var(--input); cursor: ew-resize; touch-action: none; transition: background .12s; }
   .pill:hover, .pill.is-active { background: var(--input-hover); }
   .pill-fill { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--pill); transition: background .12s; }
-  .pill-fill::after { content: ''; position: absolute; top: 6px; bottom: 6px; right: 6px; width: 2px; border-radius: 1px; background: var(--fg); opacity: .35; }
+  .pill-fill::after { content: ''; position: absolute; top: 6px; bottom: 6px; right: 6px; width: 2px; border-radius: 1px; background: var(--fg); opacity: .35; transition: opacity .15s; }
+  .pill.is-crowded .pill-fill::after { opacity: 0; }
   .pill.is-active .pill-fill { background: var(--pill-active); }
-  .pill-input { position: relative; flex: 1; min-width: 0; padding: 0 10px; text-align: right; pointer-events: none; cursor: inherit; }
-  .pill .unit { position: relative; margin-left: -6px; padding-right: 10px; }
-  .pill.is-editing { background: var(--input-hover); box-shadow: inset 0 0 0 1px var(--focus); cursor: text; }
-  .pill.is-editing .pill-input { pointer-events: auto; cursor: text; }
-  .pill.is-editing .pill-fill { opacity: .35; }
+  .pill-text { position: relative; display: flex; align-items: center; justify-content: flex-end; gap: 3px; flex: 1; min-width: 0; height: 100%; padding: 0 11px 0 10px; }
+  .pill .pill-input { position: relative; flex: none; min-width: 0; max-width: 100%; height: 18px; padding: 0 2px; border-radius: 4px; text-align: right; pointer-events: none; cursor: inherit; box-sizing: content-box; }
+  .pill .unit { position: relative; padding: 0; }
+  .pill.is-editing .pill-input { pointer-events: auto; cursor: text; background: var(--surface); box-shadow: 0 0 0 1px var(--focus); }
+  .pill.is-editing .pill-fill { opacity: .5; }
 
   /* Foldable rows */
   .label.fold { display: flex; align-items: center; gap: 4px; color: var(--muted); }
@@ -1719,6 +2326,9 @@ const styles = String.raw`
   .row:has(.stacked) > .label { align-self: start; padding-top: 3px; }
   .value.stacked { flex-direction: column; align-items: stretch; gap: 3px; padding-block: 2px; }
   .item.is-disabled { opacity: .38; }
+  .label:not(.fold) { user-select: none; }
+  .item.is-reset .value { animation: cc-reset .45s cubic-bezier(.3, 1.4, .5, 1); }
+  @keyframes cc-reset { 30% { transform: scale(.97); opacity: .6; } }
   .expand { padding: 2px 10px 8px calc(36% + 4px); }
 
   /* Fields */
@@ -1762,6 +2372,13 @@ const styles = String.raw`
 
   /* Knob */
   .knob { flex: none; width: 28px; height: 28px; margin: -3px 0; border-radius: 50%; cursor: ns-resize; }
+  .knob svg { transition: transform .32s cubic-bezier(.3, 1.6, .5, 1); }
+  .knob:hover svg { transform: scale(1.06); }
+  .knob.is-active svg { transform: scale(1.12); }
+  .knob-value { transition: stroke-width .2s; }
+  .knob.is-active .knob-value { stroke-width: 3.2; }
+  .knob.is-limit svg { animation: cc-limit .32s cubic-bezier(.3, 1.6, .5, 1); }
+  @keyframes cc-limit { 35% { transform: scale(1.2); } }
   .knob-track, .knob-value { fill: none; stroke-width: 2.5; stroke-linecap: round; }
   .knob-track { stroke: var(--track); }
   .knob-value { stroke: var(--accent); }
@@ -1772,10 +2389,12 @@ const styles = String.raw`
   /* Switch */
   .switch { position: relative; display: block; width: 26px; height: 16px; cursor: pointer; }
   .switch input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
-  .switch span { position: absolute; inset: 0; border-radius: 99px; background: var(--track); transition: background .15s; pointer-events: none; }
-  .switch span::after { content: ''; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--surface); box-shadow: 0 1px 2px rgb(0 0 0 / .2); transition: transform .18s cubic-bezier(.2, .8, .2, 1); }
+  .switch span { position: absolute; inset: 0; border-radius: 99px; background: var(--track); transition: background .2s; pointer-events: none; }
+  .switch span::after { content: ''; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 99px; background: var(--surface); box-shadow: 0 1px 2px rgb(0 0 0 / .25); transition: transform .42s cubic-bezier(.3, 1.6, .45, 1), width .18s ease, background .2s; }
+  .switch:active span::after { width: 15px; }
   .switch input:checked + span { background: var(--accent); }
   .switch input:checked + span::after { transform: translateX(10px); background: var(--knob); }
+  .switch:active input:checked + span::after { transform: translateX(7px); }
   .switch input:focus-visible + span { outline: 1.5px solid var(--focus); outline-offset: 2px; }
 
   /* Select and radio */
@@ -1783,10 +2402,11 @@ const styles = String.raw`
   .select-wrap::after { content: ''; position: absolute; right: 8px; top: 50%; width: 4px; height: 4px; border: solid var(--muted); border-width: 0 1.3px 1.3px 0; transform: translateY(-75%) rotate(45deg); pointer-events: none; }
   .select { display: block; width: 100%; height: 22px; line-height: 22px; padding: 0 22px 0 7px; border-radius: 5px; background: var(--input); cursor: pointer; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .select:hover { background: var(--input-hover); }
-  .segmented { display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); gap: 2px; flex: 1; min-width: 0; padding: 2px; border-radius: 6px; background: var(--input); }
-  .segment { height: 18px; padding: 0 4px; border-radius: 4px; color: var(--muted); text-align: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; transition: background .12s, color .12s; }
-  .segment:hover { color: var(--fg); }
-  .segment[aria-checked='true'] { background: var(--surface); color: var(--fg); box-shadow: 0 0 0 .5px var(--line), 0 1px 2px rgb(0 0 0 / .1); }
+  .segmented { position: relative; display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); gap: 2px; flex: 1; min-width: 0; padding: 2px; border-radius: 6px; background: var(--input); }
+  .segment { position: relative; height: 18px; padding: 0 4px; border-radius: 4px; color: var(--muted); text-align: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; transition: color .15s; }
+  .segment:hover, .segment[aria-checked='true'] { color: var(--fg); }
+  .indicator { position: absolute; top: 0; left: 0; width: 0; border-radius: 4px; background: var(--surface); box-shadow: 0 0 0 .5px var(--line), 0 1px 3px rgb(0 0 0 / .14); pointer-events: none; }
+  .indicator.is-placed { transition: transform .38s cubic-bezier(.3, 1.35, .5, 1), width .38s cubic-bezier(.3, 1.35, .5, 1), height .2s; }
 
   /* Button and separator */
   .button { display: flex; align-items: center; justify-content: center; width: 100%; height: 24px; border-radius: 6px; background: var(--input); font-weight: 600; transition: background .12s, transform .08s; }
@@ -1826,6 +2446,45 @@ const styles = String.raw`
   .ease-dot { position: absolute; top: 0; left: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: cc-ease 1.2s infinite alternate; }
   @keyframes cc-ease { to { left: calc(100% - 6px); } }
 
+  /* Curve editor (spring, ease) */
+  .curve { position: relative; flex: 1; min-width: 0; height: 84px; border-radius: 5px; background: var(--input); overflow: hidden; transition: background .12s; }
+  .curve:hover, .curve.is-active { background: var(--input-hover); }
+  .curve:focus-visible { outline-offset: 1px; }
+  .curve.is-reset .curve-line { animation: cc-reset .45s cubic-bezier(.3, 1.4, .5, 1); }
+  .curve-fields { position: absolute; top: 3px; left: 3px; right: 26px; display: flex; gap: 1px; overflow: hidden; }
+  .curve-fields .field-wrap { flex: none; height: 17px; background: transparent; border-radius: 4px; transition: background .12s, color .12s; }
+  .curve-fields .field-wrap:hover, .curve-fields .field-wrap.is-scrubbing, .curve-fields .field-wrap:focus-within { background: var(--surface); }
+  .curve-fields .field-wrap.is-driven { background: var(--surface); box-shadow: inset 0 0 0 1px var(--faint); }
+  .curve-fields .field-wrap.is-driven .prefix { color: var(--fg); }
+  .curve-fields .field { flex: none; width: 5.5ch; padding: 0 4px 0 3px; font-size: 10px; }
+  .curve-fields .prefix { padding-left: 4px; font-size: 9px; letter-spacing: .02em; }
+  .curve-select { height: 17px; padding: 0 4px; border-radius: 4px; font-size: 10px; color: var(--fg); cursor: pointer; }
+  .curve-select:hover { background: var(--surface); }
+  .curve-play { position: absolute; top: 3px; right: 3px; display: grid; place-items: center; width: 19px; height: 17px; padding: 0; border-radius: 4px; color: var(--muted); }
+  .curve-play:hover, .is-playing .curve-play { background: var(--surface); color: var(--fg); }
+  .curve-play svg { display: block; width: 10px; height: 10px; fill: currentColor; }
+  .curve-play .icon-pause, .is-playing .curve-play .icon-play { display: none; }
+  .is-playing .curve-play .icon-pause { display: inline; }
+  .curve-area { position: absolute; top: 24px; left: 0; right: 18px; bottom: 0; cursor: move; touch-action: none; }
+  .curve-area svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .curve-line { fill: none; stroke: var(--fg); stroke-width: 1.5; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+  .curve-target { stroke: var(--track); stroke-width: 1; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+  .curve-head { stroke: var(--faint); stroke-width: 1; opacity: 0; vector-effect: non-scaling-stroke; }
+  .is-playing .curve-head { opacity: .6; }
+  .curve-caption { position: absolute; right: 5px; bottom: 3px; color: var(--muted); font: 500 10px/1 ui-monospace, 'SF Mono', Menlo, monospace; pointer-events: none; }
+  .curve-legend { position: absolute; left: 4px; bottom: 3px; display: flex; flex-direction: column; gap: 1px; padding: 2px 5px; border-radius: 4px; background: color-mix(in srgb, var(--surface) 80%, transparent); color: var(--muted); font-size: 9px; line-height: 1.15; opacity: 0; transition: opacity .15s; pointer-events: none; }
+  .curve:hover .curve-legend, .curve:focus-visible .curve-legend, .curve.is-active .curve-legend { opacity: 1; }
+  .curve-caption { transition: opacity .15s; }
+  .curve:hover .curve-caption, .curve.is-active .curve-caption { opacity: 0; }
+  /* The lane: a ball rises from the start line to the target, as the value does. */
+  .curve-lane { position: absolute; top: 24px; right: 4px; bottom: 0; width: 10px; pointer-events: none; }
+  .curve-lane::before { content: ''; position: absolute; left: 4px; top: var(--target, 10%); bottom: calc(100% - var(--start, 95%)); width: 2px; border-radius: 1px; background: var(--track); }
+  .curve-lane::after { content: ''; position: absolute; left: 1px; right: 1px; top: var(--target, 10%); height: 1px; background: var(--faint); }
+  .curve-ball { position: absolute; left: 1px; top: var(--start, 95%); width: 8px; height: 8px; margin-top: -4px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 1.5px var(--surface); }
+  .curve-summary { gap: 6px; }
+  .curve-summary svg { flex: none; width: 40px; height: 12px; }
+  .curve-summary path { fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+
   /* Monitors */
   .readout { flex: 1; min-width: 0; height: 22px; padding: 0 7px; line-height: 22px; border-radius: 5px; background: var(--input); color: var(--muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .log { flex: 1; min-width: 0; margin: 0; height: calc(var(--lines) * 14px + 8px); padding: 4px 7px; line-height: 14px; border-radius: 5px; background: var(--input); color: var(--muted); overflow: auto; white-space: pre; }
@@ -1849,10 +2508,14 @@ const styles = String.raw`
   .folder .folder .folder-inner { margin-left: 14px; border-left: 1px solid var(--line); }
   .folder .folder .folder-inner .row, .folder .folder .folder-inner .folder-head { padding-left: 8px; }
   .tabbar { display: flex; align-items: center; gap: 2px; padding: 6px 5px 4px 10px; }
-  .tablist { display: flex; flex: 1; gap: 2px; padding: 2px; border-radius: 7px; background: var(--input); }
-  .tab { flex: 1; height: 20px; padding: 0 6px; border-radius: 5px; color: var(--muted); text-align: center; font-weight: 600; white-space: nowrap; }
-  .tab:hover { color: var(--fg); }
-  .tab[aria-selected='true'] { background: var(--surface); color: var(--fg); box-shadow: 0 0 0 .5px var(--line), 0 1px 2px rgb(0 0 0 / .1); }
+  .tablist { position: relative; display: flex; flex: 1; gap: 2px; padding: 2px; border-radius: 7px; background: var(--input); }
+  .tablist .indicator { border-radius: 5px; }
+  .tab { position: relative; flex: 1; height: 20px; padding: 0 6px; border-radius: 5px; color: var(--muted); text-align: center; font-weight: 600; white-space: nowrap; transition: color .15s; }
+  .tab:hover, .tab[aria-selected='true'] { color: var(--fg); }
+  .tabs[data-direction='next'] > .tabpanel:not([hidden]) { animation: cc-tab-next .32s cubic-bezier(.2, .9, .3, 1); }
+  .tabs[data-direction='previous'] > .tabpanel:not([hidden]) { animation: cc-tab-previous .32s cubic-bezier(.2, .9, .3, 1); }
+  @keyframes cc-tab-next { from { opacity: 0; transform: translateX(6px); } }
+  @keyframes cc-tab-previous { from { opacity: 0; transform: translateX(-6px); } }
 
   /* Menu and status */
   .menu { position: absolute; z-index: 10; min-width: 156px; padding: 4px; border-radius: 9px; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow); animation: cc-pop .12s ease-out; }
@@ -1861,6 +2524,7 @@ const styles = String.raw`
   .menu-item:hover, .menu-item:focus-visible { background: var(--input); outline: none; }
   .menu-item.danger { color: var(--danger); }
   @keyframes cc-pop { from { opacity: 0; transform: translateY(-2px) scale(.98); } }
+  .panel.is-floating { --shadow: 0 0 0 .5px rgb(0 0 0 / .06), 0 4px 10px rgb(0 0 0 / .08), 0 24px 56px rgb(0 0 0 / .18); }
   .status { position: absolute; left: 50%; bottom: 8px; max-width: calc(100% - 20px); padding: 5px 9px; border-radius: 7px; background: var(--fg); color: var(--surface); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0; transform: translate(-50%, 4px); transition: opacity .15s, transform .15s; pointer-events: none; }
   .status.is-visible { opacity: 1; transform: translate(-50%, 0); }
   .status.is-error { background: var(--danger); color: #fff; }

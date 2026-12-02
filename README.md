@@ -27,7 +27,15 @@ scene.bind('speed', material.uniforms.uSpeed, 'value')
 if (import.meta.env.DEV) mountPanel(scene, { persist: true, toggleKey: 'g' })
 ```
 
-The core has no DOM or framework dependency. The panel is a separate `/ui` entry, isolated in Shadow DOM, so production builds can leave it out. About 9 KB (core) and 18 KB (panel) gzipped, unminified.
+**In short:** declare with `createControls(id, schema)`, read `values`, write with `set`, react with `onChange` or `bind`, and show it with `mountPanel`. The schema can be written up front (fully typed) or built in code with `add`, or both:
+
+```ts
+const gui = createControls('scene', {})          // procedural, like Tweakpane
+gui.add('speed', number(1, { min: 0, max: 4 }))
+gui.get('speed')                                 // added controls are read by path
+```
+
+The core has no DOM or framework dependency. The panel is a separate `/ui` entry, isolated in Shadow DOM, so production builds can leave it out. About 13 KB (core) and 28 KB (panel) gzipped, unminified.
 
 Agents: read [AGENTS.md](AGENTS.md) for rules, recipes, pitfalls, and validation.
 
@@ -47,6 +55,8 @@ Plain values are inferred: `boolean` → switch, `number` → field, hex `string
 | `mat3(v)`, `mat4(v)`, `matrix(v, { rows, cols, columnMajor })` | shape of `v` | Column-major by default. |
 | `list(v, { stride, minItems, maxItems, min, max })` | shape of `v` | Rows of numbers or vectors; flat buffers with `stride`. |
 | `interval([a, b], { min, max })`, `bezier([x1, y1, x2, y2])` | tuple | |
+| `spring({ stiffness, damping, mass })` | `{ stiffness, damping, mass }` | Edited on its curve: drag ← → for stiffness, ↑ ↓ for bounce; ▶ replays it. Spreads into Motion; `springAt` and `springDuration` give the curve in code. |
+| `ease('power2.out')` | ease string | Power (continuous strength; uneven `power.inOut(1, 3)`), elastic, and back, edited on their curve. Native GSAP strings when GSAP has them; `easeFn(value)` gives a function for any. |
 | `monitor(v, { graph, min, max, lines, interval })` | read-only | Your code writes it; not saved in presets. |
 | `button(label, onClick?)`, `separator(title?)`, `fps()` | — | Not part of the values. Separators need any unused key. |
 | `folder(children, { title, open })`, `tabs({ page: { … } })` | group | Tab pages become groups at the parent level. |
@@ -75,13 +85,25 @@ Presets store engine objects as plain arrays, so they move between engines. `hex
 ## Store
 
 ```ts
-controls.values                      // typed values
-controls.get(path); controls.set(path, value)   // set validates and throws on invalid values
-controls.reset(path?)
-controls.toJSON(path?)               // JSON.stringify(controls) works too
-controls.load(json, path?)           // → { applied, skipped }; invalid entries are skipped
-controls.onChange(listener); controls.onAction(path, handler); controls.trigger(path)
-controls.bind(path, target, key?) // or bind(path, (value) => …)
+// Read
+controls.values.motion.speed                 // typed
+controls.get('motion.speed')                 // by path, also for controls added at runtime
+
+// Write: validated, throws with the path and the reason
+controls.set('motion.speed', 2)
+controls.reset()                             // or reset('motion'), reset('motion.speed')
+controls.load(json, path?)                   // presets → { applied, skipped }
+controls.toJSON(path?)                       // JSON.stringify(controls) works too
+
+// React; each returns a stop function
+controls.onChange(({ path, value, last, source }) => …)   // last is false mid-drag
+controls.onAction('replay', () => …)         // controls.trigger('replay') runs it
+controls.bind(path, target, key?)            // or bind(path, (value) => …)
+
+// Structure, like Tweakpane's addBinding and dispose; a mounted panel follows
+controls.add('lights.key', number(1, { min: 0, max: 4 }), { before: 'fill' })
+controls.update('speed', { max: 10, label: 'Speed' })      // also options, hidden, unit…
+controls.remove('lights.key')
 ```
 
 In Vue, pass `reactive` so panel edits update components: `createControls('portfolio', { … }, { reactive })`.
@@ -90,13 +112,13 @@ In Vue, pass `reactive` so panel edits update components: `createControls('portf
 
 ```ts
 const panel = mountPanel(controls, {
-  title, container, position: 'top-right', width: 280, expanded: true, visible: true,
+  title, container, position: 'top-right', margin: 12, width: 280, expanded: true, visible: true,
   persist: true, toggleKey: 'g', theme: 'auto',
 })
 panel.show(); panel.hide(); panel.toggle(); panel.setExpanded(false); panel.dispose()
 ```
 
-Drag number fields to scrub or click to type (<kbd>Shift</kbd> ×10, <kbd>Alt</kbd> ×0.1). Click the title to collapse; drag it to move. The ⋯ menus copy, paste, export, import, or reset a group.
+Drag number fields to scrub or click to type (<kbd>Shift</kbd> ×10, <kbd>Alt</kbd> ×0.1). Double-click a label (or a spring or ease curve) to restore its default. Drag spring and ease curves directly; the legend on hover names each direction, and ▶ replays the motion. Click the title to collapse; drag or throw it to float the panel. The panel's ⋯ menu moves it to the other side or docks it back; every ⋯ menu copies, pastes, exports, imports, or resets its group.
 
 ## Tests
 

@@ -3,7 +3,7 @@
 // Pointer drags need real pointers (Pointer Capture); check them by hand or with a browser driver.
 import {
   bezier, button, color, createControls, folder, interval, knob, list, mat4, monitor,
-  mat3, number, quat, radio, select, separator, tabs, text, vec2, vec3,
+  mat3, number, quat, radio, select, separator, spring, ease, tabs, text, vec2, vec3,
 } from '../dist/index.js'
 import { mountPanel } from '../dist/ui.js'
 
@@ -445,11 +445,21 @@ test('collapses, applies themes, and floats when no container is given', async (
   equal(shell.dataset.theme, 'dark')
   equal(panel.element.style.position, 'fixed')
   equal([panel.element.style.bottom, panel.element.style.left, panel.element.style.width], ['12px', '12px', '300px'])
+  const header = shell.querySelector('.head')
+  const body = shell.querySelector('.body')
+  const toggle = shell.querySelector('.head-toggle')
+  const field = body.querySelector('input')
+  field.focus()
   panel.setExpanded(false)
   assert(shell.classList.contains('is-collapsed'), 'collapsed')
-  const toggle = shell.querySelector('.head-toggle')
+  equal(body.getBoundingClientRect().height, 0, 'body disappears immediately:')
+  const outer = shell.getBoundingClientRect()
+  const title = header.getBoundingClientRect()
+  near([title.top - outer.top], [outer.bottom - title.bottom])
+  assert(panel.element.shadowRoot.activeElement === toggle, 'focus returns to the header')
   toggle.click() // Keyboard activation (Enter or Space) has detail 0, like click().
   assert(!shell.classList.contains('is-collapsed'), 'keyboard expands')
+  assert(body.getBoundingClientRect().height > 0, 'controls are visible again')
   equal(toggle.getAttribute('aria-expanded'), 'true')
   panel.dispose()
   assert(!panel.element.isConnected, 'disposed')
@@ -643,6 +653,224 @@ test('renders tab pages on first selection only', async () => {
   ui.controls.set('two.b', 7)
   await frame()
   equal(ui.row('B').querySelector('input').value, '7.0')
+  ui.cleanup()
+})
+
+test('edits springs on their response curve and folds them', async () => {
+  const ui = mount({ bounce: spring({ stiffness: 300, damping: 18 }) })
+  const graph = ui.$('.curve')
+  const item = graph.closest('.item')
+  assert(ui.$('.curve-line').getAttribute('d').startsWith('M0 '), 'draws the curve')
+  assert(/\d\.\d\d s/.test(ui.$('.curve-caption').textContent), 'shows the settle time')
+  equal(item.querySelectorAll('.pill').length, 0, 'no separate sliders:')
+  equal([...graph.querySelectorAll('.curve-fields .prefix')].map((p) => p.textContent), ['stiff', 'damp', 'mass'])
+  equal(ui.$('.curve-legend').textContent, '← softer · stiffer →↑ bouncier · calmer ↓')
+  const [stiffness, damping, mass] = [...graph.querySelectorAll('.curve-fields input')]
+  equal([stiffness.value, damping.value, mass.value], ['300', '18', '1'])
+  type(mass, '2')
+  equal(ui.controls.values.bounce, { stiffness: 300, damping: 18, mass: 2 })
+  press(graph, 'ArrowRight')
+  equal(ui.controls.values.bounce.stiffness, 330, 'right: stiffer')
+  press(graph, 'ArrowUp')
+  assert(ui.controls.values.bounce.damping < 18, 'up: bouncier')
+  press(graph, 'ArrowDown', { shiftKey: true })
+  assert(ui.controls.values.bounce.damping > 18, 'shift: bigger steps')
+  const before = ui.$('.curve-line').getAttribute('d')
+  ui.controls.set('bounce', { stiffness: 80, damping: 4, mass: 1 })
+  await frame()
+  assert(ui.$('.curve-line').getAttribute('d') !== before, 'redraws after outside changes')
+  equal(damping.value, '4')
+  item.querySelector('.label.fold').click()
+  const summary = item.querySelector('.summary')
+  assert(!summary.hidden && summary.querySelector('svg path').getAttribute('d').startsWith('M0 '), 'folded: a small curve')
+  assert(/\d\.\d\d s$/.test(summary.textContent) && summary.title.includes('damping 4'), `summary: ${summary.textContent}`)
+  ui.cleanup()
+})
+
+test('edits power eases with a strength, and uneven inOut', async () => {
+  const ui = mount({ ease: ease('power2.out') })
+  const graph = ui.$('.curve')
+  const [power, out] = [...graph.querySelectorAll('.curve-fields .field-wrap')]
+  assert(!power.hidden && out.hidden, 'one strength for in or out')
+  press(graph, 'ArrowUp')
+  equal(ui.controls.values.ease, 'power.out(2.1)', 'up: stronger')
+  press(graph, 'ArrowDown')
+  equal(ui.controls.values.ease, 'power2.out', 'back to the GSAP name')
+  const select = graph.querySelector('select')
+  select.value = 'power.inOut'
+  select.dispatchEvent(new Event('change'))
+  await frame()
+  assert(!power.hidden && !out.hidden, 'inOut: a strength for each half')
+  equal(power.querySelector('.prefix').textContent, 'in')
+  press(graph, 'ArrowRight', { shiftKey: true })
+  equal(ui.controls.values.ease, 'power.inOut(1, 3)', 'right: strength moves to the end')
+  equal(ui.$('.curve-legend').textContent, '← stronger in · stronger out →↑ stronger · softer ↓')
+  ui.cleanup()
+})
+
+test('edits GSAP eases on their curve', async () => {
+  const ui = mount({ pop: ease('elastic.out(1, 0.3)') })
+  const graph = ui.$('.curve')
+  const select = graph.querySelector('select')
+  const [, , amplitude, period, overshoot] = [...graph.querySelectorAll('.curve-fields .field-wrap')]
+  equal(select.value, 'elastic.out')
+  assert(!amplitude.hidden && !period.hidden && overshoot.hidden, 'elastic shows amplitude and period')
+  press(graph, 'ArrowUp')
+  equal(ui.controls.values.pop, 'elastic.out(1.1, 0.3)', 'up: more amplitude')
+  press(graph, 'ArrowRight')
+  equal(ui.controls.values.pop, 'elastic.out(1.1, 0.33)', 'right: longer period')
+  select.value = 'back.inOut'
+  select.dispatchEvent(new Event('change'))
+  equal(ui.controls.values.pop, 'back.inOut(1.7)')
+  await frame()
+  assert(amplitude.hidden && period.hidden && !overshoot.hidden, 'back shows overshoot')
+  press(graph, 'ArrowUp')
+  equal(ui.controls.values.pop, 'back.inOut(1.8)')
+  graph.closest('.item').querySelector('.label.fold').click()
+  await frame()
+  equal(graph.closest('.item').querySelector('.summary').textContent, 'back.inOut(1.8)')
+  ui.cleanup()
+})
+
+test('resets a value when its label is double-clicked', async () => {
+  const ui = mount({ speed: number(1, { min: 0, max: 2 }), name: 'pat', on: true, stats: monitor(3) })
+  ui.controls.set('speed', 2)
+  ui.controls.set('name', 'other')
+  const label = ui.row('Speed').querySelector('.label')
+  label.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+  equal([ui.controls.values.speed, ui.controls.values.name], [1, 'other'], 'only that value:')
+  assert(ui.row('Speed').classList.contains('is-reset'), 'flashes the row')
+  ui.row('Name').querySelector('.label').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+  equal(ui.controls.values.name, 'pat')
+  ui.controls.values.stats = 9
+  ui.row('Stats').querySelector('.label').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+  equal(ui.controls.values.stats, 9, 'monitors are not reset')
+  ui.cleanup()
+})
+
+test('adds, removes, and updates rows at runtime', async () => {
+  const ui = mount({ speed: number(1, { min: 0, max: 2 }), group: { a: 1 }, pages: tabs({ one: { b: 1 }, two: { c: 2 } }) })
+  ui.$('.folder-toggle').click()
+  ui.$$('.tab')[1].click()
+  ui.controls.add('extra', number(3, { min: 0, max: 10 }))
+  ui.controls.add('group.flag', true)
+  ui.controls.add('two.d', '#ff0000')
+  ui.controls.add('first', 'hello', { before: 'speed' })
+  await Promise.resolve()
+  equal(ui.$$('.label').map((label) => label.textContent), ['First', 'Speed', 'A', 'Flag', 'C', 'D', 'Extra'], 'open folder and tab survive:')
+  equal(ui.row('Extra').querySelector('input').value, '3.0')
+  ui.row('Flag').querySelector('input').click()
+  equal(ui.controls.get('group.flag'), false, 'new rows edit the store')
+  ui.controls.update('speed', { label: 'Velocity', max: 0.5, unit: 'm/s' })
+  ui.controls.remove('extra')
+  ui.controls.remove('group.a')
+  await Promise.resolve()
+  equal(ui.$$('.label').map((label) => label.textContent), ['First', 'Velocity', 'Flag', 'C', 'D'])
+  equal(ui.controls.values.speed, 0.5)
+  equal(ui.row('Velocity').querySelector('.unit').textContent, 'm/s')
+  // Direct writes still show after a re-render.
+  ui.controls.values.first = 'changed'
+  await frame()
+  equal(ui.row('First').querySelector('input').value, 'changed')
+  ui.cleanup()
+})
+
+test('slides a highlight under the selected tab and segment', async () => {
+  const ui = mount({ mode: radio('a', ['a', 'b', 'c']), pages: tabs({ one: { x: 1 }, two: { y: 2 } }) })
+  await frame()
+  const segments = ui.$$('.segment')
+  const highlight = ui.$('.segmented .indicator')
+  const at = (element) => element.style.transform
+  equal(at(highlight), `translate(${segments[0].offsetLeft}px, ${segments[0].offsetTop}px)`)
+  segments[2].click()
+  await frame()
+  equal(at(highlight), `translate(${segments[2].offsetLeft}px, ${segments[2].offsetTop}px)`)
+  equal(highlight.style.width, `${segments[2].offsetWidth}px`)
+  const tabsElement = ui.$('.tabs')
+  ui.$$('.tab')[1].click()
+  equal(ui.$('.tablist .indicator').style.transform, `translate(${ui.$$('.tab')[1].offsetLeft}px, ${ui.$$('.tab')[1].offsetTop}px)`)
+  equal(tabsElement.dataset.direction, 'next')
+  ui.$$('.tab')[0].click()
+  equal(tabsElement.dataset.direction, 'previous')
+  ui.cleanup()
+})
+
+test('moves to the other side and floats from the header menu', async () => {
+  const controls = createControls(`ui-test-layout-${++count}`, { a: 1 })
+  const panel = mountPanel(controls, { width: 240 })
+  const shadow = panel.element.shadowRoot
+  const host = panel.element
+  equal([host.style.right, host.style.top, host.style.left], ['12px', '12px', 'auto'], 'docked right:')
+  const openItem = (text) => {
+    shadow.querySelector('.head .icon').click()
+    const item = [...shadow.querySelectorAll('.menu-item')].find((entry) => entry.textContent === text)
+    if (!item) throw new Error(`No menu item ${text}: ${[...shadow.querySelectorAll('.menu-item')].map((e) => e.textContent)}`)
+    item.click()
+  }
+  openItem('Move to the left')
+  equal([host.style.left, host.style.right], ['12px', 'auto'], 'docked left:')
+  openItem('Float')
+  assert(shadow.querySelector('.panel').classList.contains('is-floating'), 'floating')
+  assert(host.style.left.endsWith('px') && host.style.top !== '12px', 'free position')
+  openItem('Dock to the side')
+  equal([host.style.left, host.style.top], ['12px', '12px'], 'docked again on the left:')
+  panel.dispose()
+  // A panel in a container has no layout items.
+  const ui = mount({ a: 1 })
+  ui.$('.head .icon').click()
+  assert(!ui.$$('.menu-item').some((entry) => entry.textContent === 'Float'), 'no layout items in a container')
+  ui.cleanup()
+})
+
+test('hides the slider handle under the text and edits only the number', async () => {
+  const ui = mount({ scale: number(0.2, { min: 0, max: 1 }), size: number(10, { min: 0, max: 100, unit: 'px' }) })
+  const pill = ui.row('Scale').querySelector('.pill')
+  await frame()
+  assert(!pill.classList.contains('is-crowded'), 'handle shown away from the text')
+  ui.controls.set('scale', 0.93)
+  await frame()
+  assert(pill.classList.contains('is-crowded'), 'handle hidden under the text')
+  ui.controls.set('scale', 1)
+  await frame()
+  assert(pill.classList.contains('is-crowded'), 'handle hidden at the end too')
+  const input = pill.querySelector('input')
+  press(pill, 'Enter')
+  assert(input.offsetWidth < pill.offsetWidth / 2, `the edit box fits the number: ${input.offsetWidth} of ${pill.offsetWidth}`)
+  input.value = '0.123456'
+  input.dispatchEvent(new Event('input'))
+  assert(input.offsetWidth > 40, 'grows while typing')
+  input.blur()
+  const unit = ui.row('Size').querySelector('.unit')
+  const field = ui.row('Size').querySelector('input')
+  assert(unit.offsetLeft >= field.offsetLeft + field.offsetWidth, 'unit after the number')
+  ui.cleanup()
+})
+
+test('curve editors: smooth damping near zero, double-click reset, direction switches', async () => {
+  const ui = mount({ bounce: spring({ stiffness: 200, damping: 0.3 }), settle: ease('power.inOut(1, 3)') })
+  const [springGraph, easeGraph] = ui.$$('.curve')
+  press(springGraph, 'ArrowDown')
+  const damping = ui.controls.values.bounce.damping
+  assert(damping > 0.3 && damping < 0.5, `a small damping moves a little, not to 0.5: ${damping}`)
+  springGraph.querySelector('.curve-area').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+  equal(ui.controls.values.bounce, { stiffness: 200, damping: 0.3, mass: 1 }, 'double-click resets:')
+  const select = easeGraph.querySelector('select')
+  select.value = 'power.out'
+  select.dispatchEvent(new Event('change'))
+  equal(ui.controls.values.settle, 'power3.out', 'out keeps the end strength')
+  ui.cleanup()
+})
+
+test('a focused select does not hold back rows it adds', async () => {
+  const ui = mount({ mode: select('a', ['a', 'b']) })
+  ui.controls.onChange(({ path, value }) => { if (path === 'mode' && value === 'b') ui.controls.add('extra', 1) })
+  const field = ui.row('Mode').querySelector('select')
+  field.focus()
+  field.value = '1' // option values are indexes
+  field.dispatchEvent(new Event('change', { bubbles: true }))
+  await Promise.resolve()
+  await Promise.resolve()
+  assert(ui.row('Extra'), 'the new row shows while the select keeps focus')
   ui.cleanup()
 })
 

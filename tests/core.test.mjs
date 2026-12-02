@@ -25,6 +25,13 @@ import {
   radio,
   select,
   separator,
+  spring,
+  springAt,
+  ease,
+  easeAt,
+  easeFn,
+  parseEase,
+  springDuration,
   tabs,
   vec2,
   vec3,
@@ -524,4 +531,164 @@ test('keeps format and parse on number nodes', () => {
   const node = createControls('formats', { p: number(0.25, { min: 0, max: 1, format, parse }) }).nodes[0]
   assert.equal(node.format, format)
   assert.equal(node.parse, parse)
+})
+
+test('springs: defaults, validation, in-place writes, and the response curve', () => {
+  const controls = createControls('springs', { bounce: spring({ stiffness: 300, damping: 18 }), soft: spring() })
+  assert.deepEqual(controls.values.bounce, { stiffness: 300, damping: 18, mass: 1 })
+  assert.deepEqual(controls.values.soft, { stiffness: 100, damping: 10, mass: 1 }, 'Motion defaults')
+  const held = controls.values.bounce
+  controls.set('bounce', { stiffness: 500, damping: 30, mass: 2 })
+  assert.equal(controls.values.bounce, held, 'same object')
+  assert.equal(held.stiffness, 500)
+  assert.throws(() => controls.set('bounce', { stiffness: 5000, damping: 1, mass: 1 }), /stiffness should be between 1 and 1000/)
+  assert.throws(() => controls.set('bounce', 3), /expected \{ stiffness, damping, mass \}/)
+  assert.throws(() => createControls('bad-spring', { s: spring({ mass: 0 }) }), /s\.mass/)
+  assert.deepEqual(controls.toJSON().bounce, { stiffness: 500, damping: 30, mass: 2 })
+  // Step response: starts at 0, ends at 1; underdamped overshoots, critically damped does not.
+  const under = { stiffness: 100, damping: 5, mass: 1 }
+  const critical = { stiffness: 100, damping: 20, mass: 1 }
+  const over = { stiffness: 100, damping: 40, mass: 1 }
+  for (const value of [under, critical, over]) {
+    assert.equal(springAt(value, 0), 0)
+    assert.ok(Math.abs(springAt(value, 10) - 1) < 1e-3)
+  }
+  const peak = (value) => Math.max(...Array.from({ length: 400 }, (_, i) => springAt(value, i / 100)))
+  assert.ok(peak(under) > 1.3, 'underdamped overshoots')
+  assert.ok(peak(critical) <= 1 + 1e-9 && peak(over) <= 1 + 1e-9, 'no overshoot from critical damping on')
+  assert.ok(springDuration(under) > springDuration(critical), 'bouncier springs settle later')
+  assert.equal(springDuration({ stiffness: 100, damping: 0, mass: 1 }), 10, 'undamped springs cap at 10 s')
+})
+
+test('reset accepts a single value path', () => {
+  const controls = createControls('reset-one', { a: 1, b: 2, group: { c: 3 } })
+  controls.set('a', 5)
+  controls.set('b', 6)
+  controls.set('group.c', 7)
+  const changes = []
+  controls.onChange((change) => changes.push([change.path, change.source]))
+  controls.reset('a')
+  assert.deepEqual([controls.values.a, controls.values.b], [1, 6])
+  controls.reset('group.c')
+  assert.equal(controls.values.group.c, 3)
+  assert.deepEqual(changes, [['a', 'reset'], ['group.c', 'reset']])
+})
+
+test('adds, removes, and updates controls at runtime', () => {
+  const controls = createControls('runtime', { speed: number(1, { min: 0, max: 2 }), mode: select('a', ['a', 'b']), group: { x: 1 }, pages: tabs({ one: { y: 2 } }) })
+  const schema = []
+  controls.onSchemaChange((change) => schema.push(`${change.type} ${change.path}`))
+
+  controls.add('extra', number(3, { min: 0, max: 10 }))
+  controls.add('group.flag', true)
+  controls.add('one.z', '#ff0000')
+  controls.add('debug', { grid: true, size: 4 }, { before: 'speed' })
+  assert.equal(controls.get('extra'), 3)
+  assert.equal(controls.get('group.flag'), true)
+  assert.equal(controls.get('one.z'), '#ff0000', 'tab pages accept new controls')
+  assert.deepEqual(controls.get('debug'), { grid: true, size: 4 })
+  assert.equal(controls.nodes[0].key, 'debug', 'before puts it first')
+  controls.set('debug.size', 8)
+  assert.deepEqual(controls.toJSON().debug, { grid: true, size: 8 })
+  controls.reset()
+  assert.equal(controls.get('debug.size'), 4, 'added controls reset too')
+  assert.throws(() => controls.add('extra', 1), /already exists/)
+  assert.throws(() => controls.add('missing.a', 1), /Unknown group: missing/)
+  assert.throws(() => controls.add('bad', number(5, { min: 0, max: 1 })), /bad: needs min < max/)
+  assert.equal(controls.get('bad'), undefined, 'a failed add changes nothing')
+
+  // Bound targets of removed controls stop receiving values.
+  const seen = []
+  controls.bind('extra', (value) => seen.push(value))
+  controls.remove('extra')
+  controls.remove('debug')
+  controls.remove('group.flag')
+  assert.equal(controls.get('extra'), undefined)
+  assert.equal('debug' in controls.values, false)
+  assert.throws(() => controls.set('extra', 1), /Unknown value: extra/)
+  controls.reset()
+  assert.deepEqual(seen, [3], 'no call after removal')
+  assert.throws(() => controls.remove('nope'), /Unknown control: nope/)
+  controls.remove('pages')
+  assert.equal('one' in controls.values, false, 'removing tabs removes their pages')
+
+  // Update: ranges move the value inside; options replace choices.
+  controls.set('speed', 2)
+  const changes = []
+  controls.onChange((change) => changes.push([change.path, change.value]))
+  controls.update('speed', { max: 1.5, label: 'Velocity', unit: 'm/s' })
+  const speed = controls.nodes.find((node) => node.key === 'speed')
+  assert.deepEqual([speed.max, speed.label, speed.unit], [1.5, 'Velocity', 'm/s'])
+  assert.equal(controls.values.speed, 1.5, 'clamped into the new range')
+  assert.deepEqual(changes, [['speed', 1.5]])
+  controls.update('mode', { options: ['c', 'd'] })
+  assert.equal(controls.values.mode, 'c', 'falls back to the first option')
+  controls.update('group', { title: 'Settings', open: true })
+  assert.deepEqual([controls.nodes.find((n) => n.key === 'group').title, controls.nodes.find((n) => n.key === 'group').open], ['Settings', true])
+  assert.throws(() => controls.update('mode', { min: 0 }), /select has no range/)
+  assert.throws(() => controls.update('speed', { min: 5 }), /needs min < max/)
+  assert.deepEqual(schema, [
+    'add extra', 'add group.flag', 'add one.z', 'add debug',
+    'remove extra', 'remove debug', 'remove group.flag', 'remove pages',
+    'update speed', 'update mode', 'update group',
+  ])
+})
+
+test('eases: GSAP strings, validation, and the curve', () => {
+  const controls = createControls('eases', { pop: ease('elastic.out(1, 0.3)'), back: ease('back.inOut'), custom: ease('elastic.in(1.5, 0.4)') })
+  assert.deepEqual(controls.values, { pop: 'elastic.out(1, 0.3)', back: 'back.inOut(1.702)', custom: 'elastic.in(1.5, 0.4)' })
+  controls.set('pop', ' back.out( 2 ) ')
+  assert.equal(controls.values.pop, 'back.out(2)', 'normalized')
+  assert.throws(() => controls.set('pop', 'expo.out'), /expected a power, elastic, or back ease/)
+  assert.throws(() => controls.set('pop', 'elastic.out(9, 0.3)'), /amplitude should be between 1 and 3/)
+  assert.throws(() => createControls('bad-ease', { e: ease('bounce.out') }), /e: invalid default/)
+  assert.deepEqual(parseEase('elastic.inOut'), { family: 'elastic', direction: 'inOut', power: 1, outPower: 1, amplitude: 1, period: 0.45, overshoot: 1.70158 })
+  for (const name of ['elastic.out(1, 0.3)', 'elastic.in', 'elastic.inOut', 'back.out', 'back.in(3)', 'back.inOut']) {
+    assert.ok(Math.abs(easeAt(name, 0)) < 1e-9 && Math.abs(easeAt(name, 1) - 1) < 1e-9, `${name} goes from 0 to 1`)
+  }
+  assert.ok(easeAt('elastic.out(1, 0.3)', 0.5) > 1, 'elastic overshoots')
+  assert.ok(easeAt('back.in', 0.2) < 0, 'back.in pulls back first')
+  assert.ok(Math.abs(easeAt('back.inOut', 0.5) - 0.5) < 1e-9, 'inOut is symmetric')
+})
+
+test('update is all or nothing and reports what changed', () => {
+  const controls = createControls('atomic', { speed: number(1, { min: 0, max: 2 }), group: { a: 1 } })
+  const changes = []
+  controls.onSchemaChange((change) => changes.push(change))
+  assert.throws(() => controls.update('speed', { label: 'Fast', min: 5 }), /needs min < max/)
+  assert.equal(controls.nodes[0].label, 'Speed', 'nothing changed')
+  assert.deepEqual(changes, [])
+  controls.update('group', { open: true })
+  assert.deepEqual(changes, [{ type: 'update', path: 'group', keys: ['open'] }])
+})
+
+test('a bind stays with the control it was made for', () => {
+  const controls = createControls('rebind', { a: 1 })
+  const seen = []
+  controls.bind('a', (value) => seen.push(value))
+  controls.remove('a')
+  controls.add('a', 5)
+  controls.set('a', 6)
+  assert.deepEqual(seen, [1], 'the old bind does not follow the new control')
+})
+
+test('power eases: GSAP names, continuous strength, and uneven inOut', () => {
+  const controls = createControls('powers', { a: ease(), b: ease('power.inOut(1, 3)'), c: ease('power.out(2.5)') })
+  assert.equal(controls.values.a, 'power2.out', 'default')
+  controls.set('a', 'power.inOut(2, 2)')
+  assert.equal(controls.values.a, 'power2.inOut', 'native GSAP name when it exists')
+  controls.set('a', 'power.in(1.5)')
+  assert.equal(controls.values.a, 'power.in(1.5)')
+  assert.throws(() => controls.set('a', 'power.in(9)'), /power should be between 0 and 5/)
+  // GSAP's formulas: power2 is a cubic.
+  assert.ok(Math.abs(easeAt('power2.in', 0.5) - 0.125) < 1e-9)
+  assert.ok(Math.abs(easeAt('power2.out', 0.5) - 0.875) < 1e-9)
+  assert.ok(Math.abs(easeAt('power2.inOut', 0.25) - 0.0625) < 1e-9)
+  assert.ok(Math.abs(easeAt('power0.out', 0.3) - 0.3) < 1e-9, 'power0 is linear')
+  // Uneven inOut: a soft start and a strong end, joined with the same speed at the middle.
+  const uneven = easeFn('power.inOut(1, 3)')
+  assert.ok(uneven(0.5) > 0.5, 'more of the way done at mid-time when the end is stronger')
+  const slope = (t) => (uneven(t + 1e-6) - uneven(t - 1e-6)) / 2e-6
+  assert.ok(Math.abs(slope(0.5 - 1e-3) - slope(0.5 + 1e-3)) < 0.05, 'no kink at the middle')
+  assert.equal(easeFn('elastic.out(1, 0.3)')(1), 1)
 })

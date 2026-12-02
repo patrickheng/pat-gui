@@ -1,6 +1,6 @@
 import {
-  bezier, button, color, createControls, folder, fps, interval, knob, list, mat4, monitor, number,
-  quat, radio, select, separator, tabs, text, vec2, vec3,
+  bezier, button, createControls, folder, fps, interval, knob, list, mat4, monitor, number,
+  quat, radio, select, separator, spring, springAt, springDuration, ease, easeAt, tabs, text, vec2, vec3,
 } from '../dist/index.js'
 import { mountPanel } from '../dist/ui.js'
 import { sections } from './docs.js'
@@ -32,9 +32,11 @@ const scene = createControls('demo-scene', {
   }, { open: true }),
   motion: {
     enabled: true,
-    duration: number(0.6, { min: 0.1, max: 2, step: 0.05, unit: 's' }),
-    easing: bezier([0.2, 0.8, 0.2, 1]),
-    preset: select('custom', ['custom', 'linear', 'elastic'], { hint: 'Overrides the curve when not custom' }),
+    duration: number(0.6, { min: 0.1, max: 2, step: 0.05, unit: 's', hidden: (v) => v.motion.preset === 'spring' }),
+    preset: select('spring', { Spring: 'spring', 'GSAP ease': 'ease', Bézier: 'custom', Linear: 'linear' }, { hint: 'Which curve drives the motion' }),
+    bounce: spring({ stiffness: 220, damping: 14 }, { hidden: (v) => v.motion.preset !== 'spring' }),
+    pop: ease('power.inOut(1, 3)', { hidden: (v) => v.motion.preset !== 'ease' }),
+    easing: bezier([0.2, 0.8, 0.2, 1], { hidden: (v) => v.motion.preset !== 'custom' }),
   },
   pages: tabs({
     space: {
@@ -70,11 +72,17 @@ const path = document.querySelector('#path polyline')
 
 function render() {
   const { shape, motion, space, grid, transform } = values
-  const easing = { linear: 'linear', elastic: 'cubic-bezier(.2, 1.6, .4, 1)' }[motion.preset] ?? `cubic-bezier(${motion.easing})`
+  // A spring becomes a CSS linear() easing that lasts until it settles.
+  const springing = motion.preset === 'spring'
+  const springTime = springing ? springDuration(motion.bounce) : 0
+  const sampled = (at) => `linear(${Array.from({ length: 41 }, (_, i) => at(i / 40).toFixed(3)).join(', ')})`
+  const easing = springing ? sampled((x) => springAt(motion.bounce, x * springTime))
+    : motion.preset === 'ease' ? sampled((x) => easeAt(motion.pop, x))
+    : motion.preset === 'linear' ? 'linear' : `cubic-bezier(${motion.easing})`
   const css = {
     '--accent-color': shape.accent, '--scale': shape.scale,
     '--rotation': `${motion.enabled ? shape.rotation : 0}deg`,
-    '--duration': `${motion.enabled ? motion.duration : 0}s`, '--easing': easing,
+    '--duration': `${motion.enabled ? (springing ? springTime : motion.duration) : 0}s`, '--easing': easing,
     '--grid-size': `${grid.size}px`, '--grid-opacity': grid.visible ? grid.opacity : 0,
     '--radius': { circle: '50%', soft: '28%', square: '6%' }[shape.form],
     '--x': `${space.position[0]}px`, '--y': `${space.position[1]}px`,
@@ -101,11 +109,8 @@ scene.onAction('randomize', () => {
   scene.set('space.position', [0, 0].map(() => Math.round(-60 + Math.random() * 120)))
 })
 
-// The playground panel floats, fixed under the top bar, and scrolls when taller than the window.
-const main = mountPanel(scene, { title: 'Playground', persist: true, toggleKey: 'g', theme, expanded: innerWidth > 860 })
-main.element.style.top = '68px'
-main.element.style.maxHeight = 'calc(100vh - 80px)'
-main.element.shadowRoot.querySelector('.panel').style.maxHeight = 'calc(100vh - 80px)'
+// The playground panel stays under the top bar and scrolls when taller than the window.
+const main = mountPanel(scene, { title: 'Playground', persist: true, toggleKey: 'g', theme, expanded: innerWidth > 860, margin: { top: 68 } })
 panels.push(main)
 render()
 
@@ -115,7 +120,7 @@ const article = document.querySelector('#docs')
 const escape = (value) => value.replace(/[&<>]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char])
 // A tiny highlighter: comments, strings, numbers, and the library's functions.
 const highlight = (code) => escape(code).replace(
-  /(\/\/[^\n]*|#[^\n]*)|('[^'\n]*'|`[^`\n]*`)|\b(\d+(?:\.\d+)?)\b|\b(createControls|mountPanel|number|knob|toggle|text|color|select|radio|vec2|vec3|vec4|quat|mat3|mat4|matrix|list|interval|bezier|monitor|button|separator|fps|folder|tabs|bind|onChange|onAction|load|set|reset)\b/g,
+  /(\/\/[^\n]*|#[^\n]*)|('[^'\n]*'|`[^`\n]*`)|\b(\d+(?:\.\d+)?)\b|\b(createControls|mountPanel|number|knob|toggle|text|color|select|radio|vec2|vec3|vec4|quat|mat3|mat4|matrix|list|interval|bezier|spring|springAt|ease|easeFn|easeAt|monitor|button|separator|fps|folder|tabs|bind|onChange|onAction|onSchemaChange|load|set|reset|add|remove|update)\b/g,
   (match, comment, string, digits, keyword) =>
     comment ? `<span class="tok-c">${comment}</span>`
       : string ? `<span class="tok-s">${string}</span>`

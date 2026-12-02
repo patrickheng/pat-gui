@@ -94,7 +94,7 @@ declare const valueType: unique symbol
 
 export type ValueKind =
   | 'number' | 'toggle' | 'text' | 'color' | 'select' | 'radio'
-  | 'point' | 'interval' | 'bezier' | 'quat' | 'matrix' | 'list'
+  | 'point' | 'interval' | 'bezier' | 'quat' | 'matrix' | 'list' | 'spring' | 'ease'
 
 export interface ValueControl<V> {
   readonly [BRAND]: 'value'
@@ -389,6 +389,158 @@ export function bezier(
 ): ValueControl<Vec4> {
   return value('bezier', [...defaultValue] as Vec4, options)
 }
+/** Spring parameters, as used by Motion, Popmotion, react-spring (`tension`/`friction`), and most physics springs. */
+export type SpringValue = { stiffness: number; damping: number; mass: number }
+export type SpringOptions = CommonOptions & { stiffness?: AxisOptions; damping?: AxisOptions; mass?: AxisOptions }
+/**
+ * A spring, edited with its response curve. The value is a plain `{ stiffness, damping, mass }`
+ * object, so it spreads straight into most animation libraries. Missing fields use Motion's defaults.
+ *
+ * @example
+ * bounce: spring({ stiffness: 300, damping: 18 })
+ * animate(element, { x: 100 }, { type: 'spring', ...ui.values.bounce })   // Motion
+ * useSpring({ to, config: { tension: s.stiffness, friction: s.damping, mass: s.mass } }) // react-spring
+ */
+export function spring(defaultValue: Partial<SpringValue> = {}, options: SpringOptions = {}): ValueControl<SpringValue> {
+  return value('spring', { stiffness: 100, damping: 10, mass: 1, ...defaultValue }, options as ValueOptions)
+}
+/** Spring ranges used when a `spring` does not set its own. */
+const springAxes = {
+  stiffness: { min: 1, max: 1000, step: 1 },
+  damping: { min: 0, max: 100, step: 0.1 },
+  mass: { min: 0.1, max: 10, step: 0.1 },
+} as const
+
+/**
+ * Position of a spring released from 0 towards 1 at rest, after `t` seconds (the step response).
+ * Handy to draw a spring or to drive your own animation without a library.
+ */
+export function springAt({ stiffness, damping, mass }: SpringValue, t: number): number {
+  if (t <= 0) return 0
+  const omega = Math.sqrt(stiffness / mass)
+  const zeta = damping / (2 * Math.sqrt(stiffness * mass))
+  if (zeta < 1) {
+    const damped = omega * Math.sqrt(1 - zeta * zeta)
+    return 1 - Math.exp(-zeta * omega * t) * (Math.cos(damped * t) + ((zeta * omega) / damped) * Math.sin(damped * t))
+  }
+  if (zeta === 1) return 1 - Math.exp(-omega * t) * (1 + omega * t)
+  const root = Math.sqrt(zeta * zeta - 1)
+  const r1 = -omega * (zeta - root)
+  const r2 = -omega * (zeta + root)
+  return 1 + (r2 * Math.exp(r1 * t) - r1 * Math.exp(r2 * t)) / (r1 - r2)
+}
+/** Seconds until the spring stays within 0.5% of its target (capped at 10 s, e.g. without damping). */
+export function springDuration(value: SpringValue): number {
+  const step = 1 / 240
+  let settled = 0
+  for (let t = 0; t <= 10; t += step) if (Math.abs(springAt(value, t) - 1) > 0.005) settled = t + step
+  return Math.min(settled, 10)
+}
+
+/**
+ * An ease, edited on its curve: GSAP's power (with a continuous strength, and an inOut whose two halves
+ * can differ), elastic, and back. The value is a string. Symmetric whole-number powers, elastic, and back
+ * are native GSAP strings (`'power2.out'`, `'elastic.out(1, 0.3)'`); `easeFn` turns any value into a
+ * function that GSAP, Motion, or your own code accept, and `easeAt` evaluates it.
+ *
+ * @example
+ * reveal: ease('power2.out'),
+ * settle: ease('power.inOut(1, 3)'),        // gentle start, strong finish
+ * pop: ease('elastic.out(1, 0.3)'),
+ * gsap.to(el, { y: 0, ease: easeFn(ui.values.settle) })
+ */
+export function ease(defaultValue: string = 'power2.out', options: CommonOptions = {}): ValueControl<string> {
+  return value('ease', defaultValue, options)
+}
+export type EaseFamily = 'power' | 'elastic' | 'back'
+export type EaseDirection = 'in' | 'out' | 'inOut'
+/**
+ * A parsed ease. `power` is the strength (1 = GSAP power1, a quad; 0 = linear); in `inOut`, `power`
+ * shapes the start and `outPower` the end. `amplitude` and `period` are elastic's; `overshoot` is back's.
+ */
+export type EaseSpec = {
+  family: EaseFamily; direction: EaseDirection
+  power: number; outPower: number; amplitude: number; period: number; overshoot: number
+}
+/** Ranges of the ease parameters. */
+export const easeAxes = {
+  power: { min: 0, max: 5, step: 0.1 },
+  outPower: { min: 0, max: 5, step: 0.1 },
+  amplitude: { min: 1, max: 3, step: 0.05 },
+  period: { min: 0.05, max: 1, step: 0.01 },
+  overshoot: { min: 0, max: 5, step: 0.05 },
+} as const
+/**
+ * Read an ease string: GSAP's `'power2.out'`, `'elastic.out(1, 0.3)'`, `'back.inOut(1.7)'`, or
+ * pat-gui's `'power.out(2.5)'` and `'power.inOut(1, 3)'`. Missing parameters use GSAP's defaults.
+ */
+export function parseEase(input: string): EaseSpec | undefined {
+  const match = /^\s*(power(\d)?|elastic|back)\.(in|out|inOut)\s*(?:\(\s*([-\d.]+)?\s*(?:,\s*([-\d.]+)\s*)?\))?\s*$/.exec(input)
+  if (!match) return undefined
+  const family = (match[1]!.startsWith('power') ? 'power' : match[1]) as EaseFamily
+  const direction = match[3] as EaseDirection
+  const first = match[4] === undefined ? undefined : Number(match[4])
+  const second = match[5] === undefined ? undefined : Number(match[5])
+  if (family === 'power' && match[2] !== undefined && first !== undefined) return undefined // 'power2.out(3)'
+  const power = family === 'power' ? (match[2] !== undefined ? Number(match[2]) : first ?? 1) : 1
+  return {
+    family, direction, power,
+    outPower: family === 'power' && direction === 'inOut' ? second ?? power : power,
+    amplitude: family === 'elastic' ? first ?? 1 : 1,
+    period: family === 'elastic' ? second ?? (direction === 'inOut' ? 0.45 : 0.3) : 0.3,
+    overshoot: family === 'back' ? first ?? 1.70158 : 1.70158,
+  }
+}
+/** The string of an ease, native GSAP whenever GSAP has it: `'power2.out'`, `'power.inOut(1, 3)'`, `'elastic.out(1, 0.3)'`. */
+export function formatEase(spec: EaseSpec): string {
+  const n = (value: number) => String(Number(value.toFixed(3)))
+  if (spec.family === 'elastic') return `elastic.${spec.direction}(${n(spec.amplitude)}, ${n(spec.period)})`
+  if (spec.family === 'back') return `back.${spec.direction}(${n(spec.overshoot)})`
+  if (spec.direction === 'inOut' && spec.outPower !== spec.power) return `power.inOut(${n(spec.power)}, ${n(spec.outPower)})`
+  return Number.isInteger(spec.power) && spec.power <= 4 ? `power${spec.power}.${spec.direction}` : `power.${spec.direction}(${n(spec.power)})`
+}
+/** A function of progress (0..1) for any ease value: pass it as `ease` to GSAP or Motion, or call it. */
+export function easeFn(input: string | EaseSpec): (t: number) => number {
+  const spec = typeof input === 'string' ? parseEase(input) : input
+  if (!spec) throw new Error(`Unknown ease: ${String(input)}`)
+  if (spec.family === 'power') {
+    const a = spec.power + 1
+    const c = (spec.direction === 'inOut' ? spec.outPower : spec.power) + 1
+    if (spec.direction === 'in') return (t) => clampUnit(t) ** a
+    if (spec.direction === 'out') return (t) => 1 - (1 - clampUnit(t)) ** c
+    // Two halves meet at t = 0.5 with the same speed, so an uneven inOut stays smooth.
+    const middle = c / (a + c)
+    return (t) => {
+      const x = clampUnit(t)
+      return x < 0.5 ? middle * (x / 0.5) ** a : 1 - (1 - middle) * ((1 - x) / 0.5) ** c
+    }
+  }
+  let out: (p: number) => number
+  if (spec.family === 'elastic') {
+    const p1 = spec.amplitude >= 1 ? spec.amplitude : 1
+    const p2 = spec.period / (spec.amplitude < 1 ? spec.amplitude : 1)
+    const p3 = (p2 / (2 * Math.PI)) * (Math.asin(1 / p1) || 0)
+    const frequency = (2 * Math.PI) / p2
+    out = (p) => (p >= 1 ? 1 : p1 * 2 ** (-10 * p) * Math.sin((p - p3) * frequency) + 1)
+  } else {
+    const s = spec.overshoot
+    out = (p) => (p <= 0 ? 0 : (p - 1) * (p - 1) * ((s + 1) * (p - 1) + s) + 1)
+  }
+  if (spec.direction === 'out') return (t) => out(clampUnit(t))
+  if (spec.direction === 'in') return (t) => 1 - out(1 - clampUnit(t))
+  return (t) => {
+    const x = clampUnit(t)
+    return x < 0.5 ? (1 - out(1 - x * 2)) / 2 : 0.5 + out((x - 0.5) * 2) / 2
+  }
+}
+/** Progress of an ease at `t` in 0..1, with GSAP's formulas. Accepts a string or a parsed ease. */
+export function easeAt(input: string | EaseSpec, t: number): number {
+  return easeFn(input)(t)
+}
+function clampUnit(t: number) {
+  return Math.min(1, Math.max(0, t))
+}
+
 /** A read-only value that your code updates. The panel samples it. */
 export function monitor<const V extends number | string | boolean>(
   initialValue: V,
@@ -441,11 +593,13 @@ export type ListNode = BaseNode & {
 } & Axis
 export type IntervalNode = BaseNode & { type: 'interval'; default: Vec2; unit?: string } & Axis
 export type BezierNode = BaseNode & { type: 'bezier'; default: Vec4 }
+export type SpringNode = BaseNode & { type: 'spring'; default: SpringValue; stiffness: Axis; damping: Axis; mass: Axis }
+export type EaseNode = BaseNode & { type: 'ease'; default: string }
 export type MonitorNode = BaseNode & {
   type: 'monitor'; default: number | string | boolean
   graph: boolean; min: number; max: number; lines: number; interval: number
 }
-export type ValueNode = NumberNode | ToggleNode | TextNode | ColorNode | ChoiceNode | PointNode | QuatNode | MatrixNode | ListNode | IntervalNode | BezierNode | MonitorNode
+export type ValueNode = NumberNode | ToggleNode | TextNode | ColorNode | ChoiceNode | PointNode | QuatNode | MatrixNode | ListNode | IntervalNode | BezierNode | SpringNode | EaseNode | MonitorNode
 export type ButtonNode = BaseNode & { type: 'button'; onClick?: () => void }
 export type SeparatorNode = { type: 'separator'; key: string; path: string; label?: string }
 export type FpsNode = BaseNode & { type: 'fps' }
@@ -485,7 +639,7 @@ export type Controls<S extends Schema> = {
    * @throws On unknown paths or invalid values; nothing is written.
    */
   set(path: string, value: unknown, options?: { last?: boolean; source?: ChangeSource }): void
-  /** Restore defaults for everything, or for one group (`'motion'`). Monitors are left alone. */
+  /** Restore defaults for everything, one group (`'motion'`), or one value (`'motion.speed'`). Monitors are left alone. */
   reset(path?: string): void
   /** Persistable values (monitors excluded). `JSON.stringify(controls)` works too. */
   toJSON(path?: string): Record<string, unknown>
@@ -514,7 +668,38 @@ export type Controls<S extends Schema> = {
    * controls.bind('offset', mesh.position)
    */
   bind<V = unknown>(path: string, target: ((value: V) => void) | object, key?: string): () => void
+  /**
+   * Add a control at runtime, like Tweakpane's `addBinding`. `path` is the new dotted key; its parent
+   * folder (or tab page) must exist. `entry` is anything a schema accepts, folders included. The value
+   * appears in `values` (untyped: read it with `get`), and a mounted panel shows it at once.
+   * @example
+   * scene.add('lights.key', number(1, { min: 0, max: 4 }))
+   * scene.add('debug', { wireframe: false, grid: true }, { before: 'motion' })
+   * @throws When the path exists, the parent is missing, or the entry is invalid. Nothing changes.
+   */
+  add(path: string, entry: Entry, options?: { before?: string }): void
+  /** Remove a control, folder, or tabs block added by the schema or by `add`. Its value is deleted. */
+  remove(path: string): void
+  /**
+   * Change a control's settings at runtime: label, hint, unit, hidden, disabled; `min`, `max`, `step`
+   * for numbers, intervals, vectors, matrices, and lists; `options` for selects and radios; `title`
+   * and `open` for folders. A value that falls outside the new range or options is moved inside, with
+   * a change event.
+   * @example scene.update('speed', { max: 10, label: 'Speed (fast)' })
+   */
+  update(path: string, patch: ControlPatch): void
+  /** Listen to `add`, `remove`, and `update`. Panels use it to re-render. */
+  onSchemaChange(listener: (change: SchemaChange) => void): () => void
 }
+
+export type ControlPatch = CommonOptions & AxisOptions & {
+  unit?: string
+  options?: readonly OptionValue[] | Readonly<Record<string, OptionValue>>
+  title?: string
+  open?: boolean
+}
+/** `keys` lists the settings an `update` changed. */
+export type SchemaChange = { type: 'add' | 'remove' | 'update'; path: string; keys?: string[] }
 
 export type CreateOptions = {
   /** Wrap the values, e.g. Vue's `reactive`, so that UI edits are tracked. */
@@ -548,7 +733,23 @@ export function createControls<const S extends Schema>(
   const raw = defaultsOf(nodes)
   const values = (options.reactive ? options.reactive(raw) : raw) as Values<S>
   const listeners = new Set<(change: Change) => void>()
+  const schemaListeners = new Set<(change: SchemaChange) => void>()
   const actions = new Map<string, Set<() => void>>()
+  const emitSchema = (change: SchemaChange) => {
+    for (const listener of schemaListeners) {
+      try { listener(change) } catch (error) { console.error(`[pat-gui] ${id}: a schema listener threw`, error) }
+    }
+  }
+  /** The node list and value object that hold `path`'s key. Tab pages are folders; their values sit at the parent level. */
+  const parentOf = (path: string) => {
+    const dot = path.lastIndexOf('.')
+    const parentPath = dot < 0 ? '' : path.slice(0, dot)
+    const key = path.slice(dot + 1)
+    if (!parentPath) return { list: nodes, record: values as Record<string, unknown>, key, prefix: '' }
+    const parent = index.get(parentPath)
+    if (!parent || parent.type !== 'folder') throw new Error(`Unknown group: ${parentPath}`)
+    return { list: parent.children, record: controls.get(parentPath) as Record<string, unknown>, key, prefix: `${parentPath}.` }
+  }
 
   // One failing listener must not stop the others or undo the write; report it instead.
   const emit = (change: Change) => {
@@ -570,6 +771,8 @@ export function createControls<const S extends Schema>(
     // Vectors, rotations, matrices, and flat buffers are updated in place to keep engine objects intact.
     const inPlace = node.type === 'point' || node.type === 'quat' || node.type === 'matrix' || (node.type === 'list' && node.layout === 'flat')
     if (inPlace && typeof target[key] === 'object' && target[key] !== null && assignNumbers(target[key] as object, next)) return
+    // Springs keep their object, so code holding it sees the new parameters.
+    if (node.type === 'spring' && isRecord(target[key])) { Object.assign(target[key] as object, next); return }
     target[key] = next
   }
 
@@ -591,7 +794,9 @@ export function createControls<const S extends Schema>(
       emit({ path, value: controls.get(path), last, source })
     },
     reset(path) {
-      for (const node of valueNodes(groupOf(path))) if (node.type !== 'monitor') write(node, structuredClone(node.default))
+      const single = path ? index.get(path) : undefined
+      const targets = single && isValueNode(single) ? [single] : valueNodes(groupOf(path))
+      for (const node of targets) if (node.type !== 'monitor') write(node, structuredClone(node.default))
       emit({ path: path ?? null, value: path ? controls.get(path) : values, last: true, source: 'reset' })
     },
     toJSON(path) {
@@ -653,8 +858,105 @@ export function createControls<const S extends Schema>(
       }
       apply()
       return controls.onChange((change) => {
+        if (index.get(path) !== node) return // removed at runtime (or replaced by another control)
         if (change.path === null || change.path === path || path.startsWith(`${change.path}.`)) apply()
       })
+    },
+    add(path, entry, { before } = {}) {
+      const { list, record, key, prefix } = parentOf(path)
+      if (list.some((node) => node.key === key) || index.has(path)) throw new Error(`${path} already exists.`)
+      // Validate everything before touching the store.
+      const [node] = normalize({ [key]: entry } as Schema, prefix)
+      const added = new Map<string, Node>()
+      indexNodes([node!], added)
+      for (const addedPath of added.keys()) if (index.has(addedPath)) throw new Error(`Duplicate control path: ${addedPath}`)
+      const at = before === undefined ? -1 : list.findIndex((sibling) => sibling.key === before)
+      if (before !== undefined && at < 0) throw new Error(`${path}: no sibling named ${before}.`)
+      ;(list as Node[]).splice(at < 0 ? list.length : at, 0, node!)
+      for (const [addedPath, addedNode] of added) index.set(addedPath, addedNode)
+      Object.assign(record, defaultsOf([node!]))
+      emitSchema({ type: 'add', path })
+    },
+    remove(path) {
+      const { list, record, key } = parentOf(path)
+      const at = list.findIndex((node) => node.key === key)
+      if (at < 0) throw new Error(`Unknown control: ${path}`)
+      const [node] = (list as Node[]).splice(at, 1)
+      const removed = new Map<string, Node>()
+      indexNodes([node!], removed)
+      for (const removedPath of removed.keys()) { index.delete(removedPath); actions.delete(removedPath) }
+      if (node!.type === 'tabs') for (const page of node!.pages) Reflect.deleteProperty(record, page.key)
+      else Reflect.deleteProperty(record, key)
+      emitSchema({ type: 'remove', path })
+    },
+    update(path, patch) {
+      const node = index.get(path) as (Node & Record<string, unknown>) | undefined
+      if (!node) throw new Error(`Unknown control: ${path}`)
+      const keys = Object.keys(patch)
+      // Work out every change first, then apply them together, so a failed update changes nothing.
+      const next: Record<string, unknown> = {}
+      if (node.type === 'folder') {
+        if ('title' in patch) next.title = patch.title ?? humanize(node.key)
+        if ('open' in patch) next.open = Boolean(patch.open)
+        if ('hidden' in patch) next.hidden = patch.hidden
+      } else {
+        if ('label' in patch) next.label = patch.label ?? humanize(node.key)
+        for (const field of ['hint', 'hidden', 'disabled', 'unit'] as const) if (field in patch) next[field] = patch[field]
+        if (patch.min !== undefined || patch.max !== undefined || patch.step !== undefined) {
+          const merge = (current: Axis): Axis => {
+            const axisNext = { min: patch.min ?? current.min, max: patch.max ?? current.max, step: patch.step ?? current.step }
+            if (!(axisNext.min < axisNext.max) || !(axisNext.step > 0)) throw new Error(`${path}: needs min < max and a positive step.`)
+            return axisNext
+          }
+          if (node.type === 'point') next.axes = (node.axes as Axis[]).map(merge)
+          else if (['number', 'interval', 'matrix', 'list'].includes(node.type)) Object.assign(next, merge(node as unknown as Axis))
+          else throw new Error(`${path}: ${node.type} has no range.`)
+        }
+        if (patch.options !== undefined) {
+          if (node.type !== 'select' && node.type !== 'radio') throw new Error(`${path}: only selects and radios have options.`)
+          const pairs: [string, OptionValue][] = Array.isArray(patch.options)
+            ? patch.options.map((choice) => [humanize(String(choice)), choice])
+            : Object.entries(patch.options)
+          if (pairs.length === 0) throw new Error(`${path}: needs at least one option.`)
+          next.choices = pairs
+        }
+      }
+      for (const [field, input] of Object.entries(next)) {
+        if (input === undefined) Reflect.deleteProperty(node, field)
+        else node[field] = input
+      }
+      // Move the default and the value inside the new settings.
+      const valueNode = node as unknown as ValueNode
+      if (isValueNode(valueNode) && valueNode.type !== 'monitor') {
+        const fit = (input: unknown) => {
+          if (coerce(valueNode, input).ok) return input
+          if (valueNode.type === 'number') return clampNumber(input as number, valueNode)
+          if (valueNode.type === 'interval') return (input as Vec2).map((n) => clampNumber(n, valueNode))
+          if (valueNode.type === 'select' || valueNode.type === 'radio') return valueNode.choices[0]![1]
+          if (valueNode.type === 'list') {
+            const items = listItems(valueNode, input)
+            return items ? fromItems(valueNode, items.map((item) => item.map((n) => clampNumber(n, valueNode)))) : input
+          }
+          const numbers = vectorToArray(input)
+          if (numbers && valueNode.type === 'point') return numbers.map((n, i) => clampNumber(n, valueNode.axes[i]!))
+          if (numbers && valueNode.type === 'matrix') return numbers.map((n) => clampNumber(n, valueNode))
+          return input
+        }
+        node.default = coerceOr(valueNode, fit(valueNode.default), valueNode.default)
+        const current = controls.get(path)
+        if (!coerce(valueNode, current).ok) {
+          const result = coerce(valueNode, fit(current))
+          if (result.ok) {
+            write(valueNode, result.value)
+            emit({ path, value: controls.get(path), last: true, source: 'set' })
+          }
+        }
+      }
+      emitSchema({ type: 'update', path, keys })
+    },
+    onSchemaChange(listener) {
+      schemaListeners.add(listener)
+      return () => schemaListeners.delete(listener)
     },
     check(condition) {
       if (typeof condition !== 'function') return Boolean(condition)
@@ -931,7 +1233,27 @@ function valueNode(key: string, path: string, control: ValueControl<unknown>): V
     }
     case 'bezier':
       return check({ ...common, type: 'bezier', default: defaultValue as Vec4 })
+    case 'spring': {
+      const given = options as SpringOptions
+      const current = defaultValue as SpringValue
+      return check({
+        ...common, type: 'spring', default: current,
+        stiffness: axis(current.stiffness, given.stiffness, springAxes.stiffness, `${path}.stiffness`),
+        damping: axis(current.damping, given.damping, springAxes.damping, `${path}.damping`),
+        mass: axis(current.mass, given.mass, springAxes.mass, `${path}.mass`),
+      })
+    }
+    case 'ease':
+      return check({ ...common, type: 'ease', default: defaultValue as string })
   }
+}
+
+function clampNumber(value: number, range: { min: number; max: number }) {
+  return Math.min(range.max, Math.max(range.min, value))
+}
+function coerceOr(node: ValueNode, input: unknown, fallback: unknown) {
+  const result = coerce(node, input)
+  return result.ok ? result.value : fallback
 }
 
 type Coerced = { ok: true; value: unknown } | { ok: false; reason: string }
@@ -989,13 +1311,27 @@ function coerce(node: ValueNode, input: unknown): Coerced {
         input[0] >= 0 && input[0] <= 1 && input[2] >= 0 && input[2] <= 1
         ? { ok: true, value: [...input] }
         : fail('expected [x1, y1, x2, y2] with x in 0..1')
+    case 'spring': {
+      if (!isRecord(input)) return fail('expected { stiffness, damping, mass }')
+      const fields = ['stiffness', 'damping', 'mass'] as const
+      for (const field of fields)
+        if (!inRange(input[field], node[field])) return fail(`${field} should be between ${node[field].min} and ${node[field].max}`)
+      return { ok: true, value: { stiffness: input.stiffness, damping: input.damping, mass: input.mass } }
+    }
+    case 'ease': {
+      const spec = typeof input === 'string' ? parseEase(input) : undefined
+      if (!spec) return fail("expected a power, elastic, or back ease, such as 'power2.out' or 'elastic.out(1, 0.3)'")
+      for (const field of ['power', 'outPower', 'amplitude', 'period', 'overshoot'] as const)
+        if (!inRange(spec[field], easeAxes[field])) return fail(`${field} should be between ${easeAxes[field].min} and ${easeAxes[field].max}`)
+      return { ok: true, value: formatEase(spec) }
+    }
     case 'monitor':
       return typeof input === typeof node.default ? { ok: true, value: input } : fail(`expected a ${typeof node.default}`)
   }
 }
 
 export function isValueNode(node: Node): node is ValueNode {
-  return ['number', 'toggle', 'text', 'color', 'select', 'radio', 'point', 'quat', 'matrix', 'list', 'interval', 'bezier', 'monitor'].includes(node.type)
+  return ['number', 'toggle', 'text', 'color', 'select', 'radio', 'point', 'quat', 'matrix', 'list', 'interval', 'bezier', 'spring', 'ease', 'monitor'].includes(node.type)
 }
 function* valueNodes(nodes: readonly Node[]): Generator<ValueNode> {
   for (const node of nodes) {
